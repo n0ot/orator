@@ -1455,13 +1455,11 @@ pub const Engine = struct {
         }
         e.win_norm = @floatCast(@sqrt(w2sum));
 
-        // 64-mel bin centers matching consistency.py (55 Hz .. 11000 Hz HTK mel)
-        const m0 = 2595.0 * @log10(1.0 + 55.0 / 700.0);
-        const m1 = 2595.0 * @log10(1.0 + 11000.0 / 700.0);
+        // Exact 64-mel bin centers matching training: np.geomspace(650, 12650, 66) - 650 (0..12000 Hz)
         var edges: [66]f64 = undefined;
+        const mel_ratio = 12650.0 / 650.0;
         for (0..66) |i| {
-            const m = m0 + (m1 - m0) * @as(f64, @floatFromInt(i)) / 65.0;
-            edges[i] = 700.0 * (math.pow(f64, 10.0, m / 2595.0) - 1.0);
+            edges[i] = 650.0 * math.pow(f64, mel_ratio, @as(f64, @floatFromInt(i)) / 65.0) - 650.0;
         }
         var centers: [64]f64 = undefined;
         for (0..64) |i| centers[i] = 0.5 * (edges[i] + edges[i + 2]);
