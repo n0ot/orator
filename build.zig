@@ -72,7 +72,13 @@ pub fn build(b: *std.Build) void {
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
-        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+        .cpu_features_add = std.Target.wasm.featureSet(&.{
+            .simd128,
+            .bulk_memory,
+            .nontrapping_fptoint,
+            .sign_ext,
+            .mutable_globals,
+        }),
     });
     const wasm_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

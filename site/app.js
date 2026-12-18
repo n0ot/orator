@@ -1,10 +1,13 @@
 (() => {
   "use strict";
 
+  const BUILD_TAG = "20261218d";
+  const WASM_URL = `orator.wasm?v=${BUILD_TAG}`;
   const SAMPLE_RATE = 24000;
-  const PULL_SAMPLES = 4800;       // 200 ms WASM pull batch
-  const FLUSH_MIN_SAMPLES = 24000; // Flush on sentence silence after 1.0 s for faster start
-  const FLUSH_MAX_SAMPLES = 120000; // Hard cap 5.0 s per buffer on very long texts
+  const FIRST_PULL_SAMPLES = 4800;  // 200 ms first batch for fast TTFA
+  const PULL_SAMPLES = 24000;       // 1.0 s steady-state pull batch (5x fewer JS<->WASM crossings)
+  const FLUSH_MIN_SAMPLES = 24000;  // Flush on sentence silence after 1.0 s for faster start
+  const FLUSH_MAX_SAMPLES = 240000; // Hard cap 10.0 s per buffer so long sentences never split mid-word
 
   const PRESETS = {
     story:
@@ -125,14 +128,39 @@
     } catch (_) {}
   }
 
-  // High-quality 4-tap Catmull-Rom cubic resample to hardware AudioContext sample rate
-  // so multi-buffer playback never triggers per-node iOS CoreAudio resampler resets.
+  // High-quality resampler to hardware AudioContext sample rate so multi-buffer playback
+  // never triggers per-node CoreAudio/WebAudio resampler resets.
+  // Uses an exact 8-tap Kaiser half-band FIR fast path for 24 kHz -> 48 kHz (zero imaging),
+  // and 4-tap Catmull-Rom cubic interpolation for non-2x rates (e.g. 44.1 kHz).
   function resampleToContextRate(pcm24, targetRate) {
     if (targetRate === SAMPLE_RATE) return pcm24;
+    const len = pcm24.length;
+    if (targetRate === SAMPLE_RATE * 2) {
+      const out = new Float32Array(len * 2);
+      const last = len - 1;
+      const h0 = 0.6012982;
+      const h1 = -0.1253594;
+      const h2 = 0.0254125;
+      const h3 = -0.0013514;
+      for (let i = 0; i < len; i++) {
+        out[i * 2] = pcm24[i];
+        const xm3 = pcm24[i >= 3 ? i - 3 : 0];
+        const xm2 = pcm24[i >= 2 ? i - 2 : 0];
+        const xm1 = pcm24[i >= 1 ? i - 1 : 0];
+        const x0 = pcm24[i];
+        const x1 = pcm24[i + 1 <= last ? i + 1 : last];
+        const x2 = pcm24[i + 2 <= last ? i + 2 : last];
+        const x3 = pcm24[i + 3 <= last ? i + 3 : last];
+        const x4 = pcm24[i + 4 <= last ? i + 4 : last];
+        const v = h0 * (x0 + x1) + h1 * (xm1 + x2) + h2 * (xm2 + x3) + h3 * (xm3 + x4);
+        out[i * 2 + 1] = v < -1 ? -1 : v > 1 ? 1 : v;
+      }
+      return out;
+    }
     const ratio = SAMPLE_RATE / targetRate;
-    const outLen = Math.max(1, Math.round(pcm24.length / ratio));
+    const outLen = Math.max(1, Math.round(len / ratio));
     const out = new Float32Array(outLen);
-    const last = pcm24.length - 1;
+    const last = len - 1;
     for (let i = 0; i < outLen; i++) {
       const pos = i * ratio;
       const i1 = Math.floor(pos);
@@ -275,11 +303,10 @@
     }
 
     try {
+      let burstStart = performance.now();
       while (myGen === playbackGen) {
-        const t0 = performance.now();
-        const got = wasm.orator_wasm_stream_next_f32(stream, f32Ptr, PULL_SAMPLES);
-        synthMs += performance.now() - t0;
-
+        const req = chunksPulled === 0 ? FIRST_PULL_SAMPLES : PULL_SAMPLES;
+        const got = wasm.orator_wasm_stream_next_f32(stream, f32Ptr, req);
         if (got <= 0) break;
 
         // Always re-read wasm.memory.buffer after any WASM call in case memory grew
@@ -290,18 +317,23 @@
         totalSamples += got;
         chunksPulled++;
 
-        // For short/normal utterances (<3s), buffer into ONE uninterrupted AudioBuffer;
-        // for long texts, flush cleanly on clause silences (or at 5s cap).
+        // For short/normal utterances (<10s), buffer into ONE uninterrupted AudioBuffer;
+        // for long texts, flush cleanly on inter-sentence silences (or at 10s cap).
         if (
           (pendingLen >= FLUSH_MIN_SAMPLES && endsWithSilence(chunk)) ||
           pendingLen >= FLUSH_MAX_SAMPLES
         ) {
+          synthMs += performance.now() - burstStart;
           flushSegment(false);
           await new Promise((r) => setTimeout(r, 0));
-        } else if (chunksPulled % 6 === 0) {
+          burstStart = performance.now();
+        } else if (chunksPulled % 4 === 0) {
+          synthMs += performance.now() - burstStart;
           await new Promise((r) => setTimeout(r, 0));
+          burstStart = performance.now();
         }
       }
+      synthMs += performance.now() - burstStart;
       flushSegment(true);
     } finally {
       wasm.orator_wasm_free(f32Ptr, PULL_SAMPLES * 4);
@@ -389,13 +421,13 @@
       let result;
       if (typeof WebAssembly.instantiateStreaming === "function") {
         try {
-          result = await WebAssembly.instantiateStreaming(fetch("orator.wasm"), {});
+          result = await WebAssembly.instantiateStreaming(fetch(WASM_URL), {});
         } catch (_) {
-          const resp = await fetch("orator.wasm");
+          const resp = await fetch(WASM_URL);
           result = await WebAssembly.instantiate(await resp.arrayBuffer(), {});
         }
       } else {
-        const resp = await fetch("orator.wasm");
+        const resp = await fetch(WASM_URL);
         result = await WebAssembly.instantiate(await resp.arrayBuffer(), {});
       }
       wasm = result.instance.exports;

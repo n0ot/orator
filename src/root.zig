@@ -156,13 +156,13 @@ test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, a
             try std.testing.expectEqual(engine.ORATOR_OK, rc);
             try str_pcm.appendSlice(std.testing.allocator, buf[0..got]);
         }
-        // Compare inside sentence body (away from trailing silence trim) — must stay within tiny limiter delta!
+        // Compare inside sentence body (away from trailing silence trim) — exact OLA + 5 ms cross-hop limiter!
         const check_len = @min(one.len -| 2400, str_pcm.items.len -| 2400);
         var max_diff: i32 = 0;
         for (0..check_len) |i| {
             const d = @as(i32, @intCast(@abs(@as(i32, one[i]) - @as(i32, str_pcm.items[i]))));
             if (d > max_diff) max_diff = d;
         }
-        try std.testing.expect(max_diff < 500); // < 0.015 amplitude (old mirrored-tail bug was ~12,900!)
+        try std.testing.expect(max_diff < 50); // < 0.0015 amplitude (old mirrored-tail bug was ~12,900; off-by-120 OLA was ~720!)
     }
 }

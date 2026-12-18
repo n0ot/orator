@@ -97,9 +97,21 @@ const MAKEUP_GAIN: f32 = 3.35;
 const LIMITER_CEIL: f32 = 0.8912509; // -1.0 dBTP
 
 const V4 = @Vector(4, f32);
+const I8x8 = @Vector(8, i8);
 const I8x16 = @Vector(16, i8);
+const I16x4 = @Vector(4, i16);
+const I16x8 = @Vector(8, i16);
 const I16x16 = @Vector(16, i16);
+const I32x4 = @Vector(4, i32);
 const I32x16 = @Vector(16, i32);
+
+// Zero-shuffle wasm32 i16x8 -> i32x4 flush (lowers directly to i32x4.extend_low/high_i16x8_s!).
+// Safe for up to 4 summed products because |w| <= 63 (7-bit) and |q| <= 127 => 4 * 8001 = 32004 < 32767!
+inline fn flushI16x8(p: I16x8) I32x4 {
+    const lo: I32x4 = @as(I16x4, @shuffle(i16, p, undefined, [4]i32{ 0, 1, 2, 3 }));
+    const hi: I32x4 = @as(I16x4, @shuffle(i16, p, undefined, [4]i32{ 4, 5, 6, 7 }));
+    return lo + hi;
+}
 const C = struct { r: f32, i: f32 };
 const TAU: f64 = 2.0 * math.pi;
 
@@ -109,17 +121,44 @@ inline fn fl(x: anytype) f32 {
 inline fn bound(x: f32, lo: f32, hi: f32) f32 {
     return @min(@max(x, lo), hi);
 }
+// Full f32-precision (< 3e-7 rel err) zero-libm exp(x) for x in [-80, 80].
+// Eliminates scalar software libm calls on wasm32-freestanding and auto-vectorizes!
+inline fn fastExpF32(x: f32) f32 {
+    const xc = bound(x, -80.0, 80.0);
+    const t = xc * 1.4426950408889634;
+    const ki = @floor(t);
+    const f = t - ki;
+    const p = 0.99999977 + f * (0.69315677 + f * (0.24013170 + f * (0.05587654 + f * (0.00894059 + f * 0.00189438))));
+    const exp_bits: u32 = @as(u32, @intCast(@as(i32, @intFromFloat(ki)) + 127)) << 23;
+    return p * @as(f32, @bitCast(exp_bits));
+}
+inline fn fastTanhF32(x: f32) f32 {
+    const ax = @abs(x);
+    if (ax >= 9.0) return if (x < 0.0) -1.0 else 1.0;
+    const e = fastExpF32(-2.0 * ax);
+    const r = (1.0 - e) / (1.0 + e);
+    return if (x < 0.0) -r else r;
+}
+// Full f32-precision (< 2e-7 err) cos/sin for |x| <= 0.85 rad (Vocos phase modulation)
+inline fn fastCosSmall(x: f32) f32 {
+    const x2 = x * x;
+    return 1.0 + x2 * (-0.5 + x2 * (0.041666667 + x2 * (-0.0013888889 + x2 * 2.4801587e-5)));
+}
+inline fn fastSinSmall(x: f32) f32 {
+    const x2 = x * x;
+    return x * (1.0 + x2 * (-0.16666667 + x2 * (0.0083333333 + x2 * (-0.0001984127 + x2 * 2.7557319e-6))));
+}
 inline fn sigmoid(x: f32) f32 {
-    return 1.0 / (1.0 + @exp(-bound(x, -20.0, 20.0)));
+    return 1.0 / (1.0 + fastExpF32(-bound(x, -20.0, 20.0)));
 }
 inline fn silu(x: f32) f32 {
-    return x / (1.0 + @exp(-x));
+    return x / (1.0 + fastExpF32(-x));
 }
 inline fn gelu(x: f32) f32 {
-    // Exact tanh GELU approximation (matches PyTorch F.gelu within 2e-4, super fast)
+    // Exact tanh GELU approximation (matches PyTorch F.gelu within 2e-4, zero libm!)
     const k: f32 = 0.7978845608028654; // sqrt(2 / pi)
     const inner = k * (x + 0.044715 * x * x * x);
-    return 0.5 * x * (1.0 + math.tanh(inner));
+    return 0.5 * x * (1.0 + fastTanhF32(inner));
 }
 
 // ============================================================================
@@ -169,30 +208,92 @@ const Linear = struct {
             while (j + 2 <= l.m) : (j += 2) {
                 const wa = l.w_i8[(j + 0) * np ..][0..np];
                 const wb = l.w_i8[(j + 1) * np ..][0..np];
-                var a00: I32x16 = @splat(0);
-                var a01: I32x16 = @splat(0);
-                var a10: I32x16 = @splat(0);
-                var a11: I32x16 = @splat(0);
-                var a20: I32x16 = @splat(0);
-                var a21: I32x16 = @splat(0);
-                var a30: I32x16 = @splat(0);
-                var a31: I32x16 = @splat(0);
-                var k: usize = 0;
-                while (k < np) : (k += 16) {
-                    const wva: I16x16 = @as(I8x16, wa[k..][0..16].*);
-                    const wvb: I16x16 = @as(I8x16, wb[k..][0..16].*);
-                    const x0v: I16x16 = @as(I8x16, q0[k..][0..16].*);
-                    const x1v: I16x16 = @as(I8x16, q1[k..][0..16].*);
-                    const x2v: I16x16 = @as(I8x16, q2[k..][0..16].*);
-                    const x3v: I16x16 = @as(I8x16, q3[k..][0..16].*);
-                    a00 += x0v * wva;
-                    a01 += x0v * wvb;
-                    a10 += x1v * wva;
-                    a11 += x1v * wvb;
-                    a20 += x2v * wva;
-                    a21 += x2v * wvb;
-                    a30 += x3v * wva;
-                    a31 += x3v * wvb;
+                const AccT = if (builtin.target.cpu.arch.isWasm()) I32x4 else I32x16;
+                var a00: AccT = @splat(0);
+                var a01: AccT = @splat(0);
+                var a10: AccT = @splat(0);
+                var a11: AccT = @splat(0);
+                var a20: AccT = @splat(0);
+                var a21: AccT = @splat(0);
+                var a30: AccT = @splat(0);
+                var a31: AccT = @splat(0);
+                if (comptime builtin.target.cpu.arch.isWasm()) {
+                    var k: usize = 0;
+                    while (k + 32 <= np) : (k += 32) {
+                        var p00: I16x8 = @splat(0);
+                        var p01: I16x8 = @splat(0);
+                        var p10: I16x8 = @splat(0);
+                        var p11: I16x8 = @splat(0);
+                        var p20: I16x8 = @splat(0);
+                        var p21: I16x8 = @splat(0);
+                        var p30: I16x8 = @splat(0);
+                        var p31: I16x8 = @splat(0);
+                        inline for (0..4) |s| {
+                            const off = k + s * 8;
+                            const wva: I16x8 = @as(I8x8, wa[off..][0..8].*);
+                            const wvb: I16x8 = @as(I8x8, wb[off..][0..8].*);
+                            const x0v: I16x8 = @as(I8x8, q0[off..][0..8].*);
+                            const x1v: I16x8 = @as(I8x8, q1[off..][0..8].*);
+                            const x2v: I16x8 = @as(I8x8, q2[off..][0..8].*);
+                            const x3v: I16x8 = @as(I8x8, q3[off..][0..8].*);
+                            p00 += x0v * wva;
+                            p01 += x0v * wvb;
+                            p10 += x1v * wva;
+                            p11 += x1v * wvb;
+                            p20 += x2v * wva;
+                            p21 += x2v * wvb;
+                            p30 += x3v * wva;
+                            p31 += x3v * wvb;
+                        }
+                        a00 += flushI16x8(p00);
+                        a01 += flushI16x8(p01);
+                        a10 += flushI16x8(p10);
+                        a11 += flushI16x8(p11);
+                        a20 += flushI16x8(p20);
+                        a21 += flushI16x8(p21);
+                        a30 += flushI16x8(p30);
+                        a31 += flushI16x8(p31);
+                    }
+                    while (k < np) : (k += 16) {
+                        const wva0: I16x8 = @as(I8x8, wa[k..][0..8].*);
+                        const wvb0: I16x8 = @as(I8x8, wb[k..][0..8].*);
+                        const x00: I16x8 = @as(I8x8, q0[k..][0..8].*);
+                        const x10: I16x8 = @as(I8x8, q1[k..][0..8].*);
+                        const x20: I16x8 = @as(I8x8, q2[k..][0..8].*);
+                        const x30: I16x8 = @as(I8x8, q3[k..][0..8].*);
+                        const wva1: I16x8 = @as(I8x8, wa[k + 8 ..][0..8].*);
+                        const wvb1: I16x8 = @as(I8x8, wb[k + 8 ..][0..8].*);
+                        const x01: I16x8 = @as(I8x8, q0[k + 8 ..][0..8].*);
+                        const x11: I16x8 = @as(I8x8, q1[k + 8 ..][0..8].*);
+                        const x21: I16x8 = @as(I8x8, q2[k + 8 ..][0..8].*);
+                        const x31: I16x8 = @as(I8x8, q3[k + 8 ..][0..8].*);
+                        a00 += flushI16x8(x00 * wva0 + x01 * wva1);
+                        a01 += flushI16x8(x00 * wvb0 + x01 * wvb1);
+                        a10 += flushI16x8(x10 * wva0 + x11 * wva1);
+                        a11 += flushI16x8(x10 * wvb0 + x11 * wvb1);
+                        a20 += flushI16x8(x20 * wva0 + x21 * wva1);
+                        a21 += flushI16x8(x20 * wvb0 + x21 * wvb1);
+                        a30 += flushI16x8(x30 * wva0 + x31 * wva1);
+                        a31 += flushI16x8(x30 * wvb0 + x31 * wvb1);
+                    }
+                } else {
+                    var k: usize = 0;
+                    while (k < np) : (k += 16) {
+                        const wva: I16x16 = @as(I8x16, wa[k..][0..16].*);
+                        const wvb: I16x16 = @as(I8x16, wb[k..][0..16].*);
+                        const x0v: I16x16 = @as(I8x16, q0[k..][0..16].*);
+                        const x1v: I16x16 = @as(I8x16, q1[k..][0..16].*);
+                        const x2v: I16x16 = @as(I8x16, q2[k..][0..16].*);
+                        const x3v: I16x16 = @as(I8x16, q3[k..][0..16].*);
+                        a00 += x0v * wva;
+                        a01 += x0v * wvb;
+                        a10 += x1v * wva;
+                        a11 += x1v * wvb;
+                        a20 += x2v * wva;
+                        a21 += x2v * wvb;
+                        a30 += x3v * wva;
+                        a31 += x3v * wvb;
+                    }
                 }
                 const sa = l.scales[j + 0];
                 const sb = l.scales[j + 1];
@@ -240,17 +341,48 @@ const Linear = struct {
             }
             while (j < l.m) : (j += 1) {
                 const wa = l.w_i8[j * np ..][0..np];
-                var a0: I32x16 = @splat(0);
-                var a1: I32x16 = @splat(0);
-                var a2: I32x16 = @splat(0);
-                var a3: I32x16 = @splat(0);
-                var k: usize = 0;
-                while (k < np) : (k += 16) {
-                    const wv: I16x16 = @as(I8x16, wa[k..][0..16].*);
-                    a0 += @as(I16x16, @as(I8x16, q0[k..][0..16].*)) * wv;
-                    a1 += @as(I16x16, @as(I8x16, q1[k..][0..16].*)) * wv;
-                    a2 += @as(I16x16, @as(I8x16, q2[k..][0..16].*)) * wv;
-                    a3 += @as(I16x16, @as(I8x16, q3[k..][0..16].*)) * wv;
+                const AccT = if (builtin.target.cpu.arch.isWasm()) I32x4 else I32x16;
+                var a0: AccT = @splat(0);
+                var a1: AccT = @splat(0);
+                var a2: AccT = @splat(0);
+                var a3: AccT = @splat(0);
+                if (comptime builtin.target.cpu.arch.isWasm()) {
+                    var k: usize = 0;
+                    while (k + 32 <= np) : (k += 32) {
+                        var p0: I16x8 = @splat(0);
+                        var p1: I16x8 = @splat(0);
+                        var p2: I16x8 = @splat(0);
+                        var p3: I16x8 = @splat(0);
+                        inline for (0..4) |s| {
+                            const off = k + s * 8;
+                            const wv: I16x8 = @as(I8x8, wa[off..][0..8].*);
+                            p0 += @as(I16x8, @as(I8x8, q0[off..][0..8].*)) * wv;
+                            p1 += @as(I16x8, @as(I8x8, q1[off..][0..8].*)) * wv;
+                            p2 += @as(I16x8, @as(I8x8, q2[off..][0..8].*)) * wv;
+                            p3 += @as(I16x8, @as(I8x8, q3[off..][0..8].*)) * wv;
+                        }
+                        a0 += flushI16x8(p0);
+                        a1 += flushI16x8(p1);
+                        a2 += flushI16x8(p2);
+                        a3 += flushI16x8(p3);
+                    }
+                    while (k < np) : (k += 16) {
+                        const wv0: I16x8 = @as(I8x8, wa[k..][0..8].*);
+                        const wv1: I16x8 = @as(I8x8, wa[k + 8 ..][0..8].*);
+                        a0 += flushI16x8(@as(I16x8, @as(I8x8, q0[k..][0..8].*)) * wv0 + @as(I16x8, @as(I8x8, q0[k + 8 ..][0..8].*)) * wv1);
+                        a1 += flushI16x8(@as(I16x8, @as(I8x8, q1[k..][0..8].*)) * wv0 + @as(I16x8, @as(I8x8, q1[k + 8 ..][0..8].*)) * wv1);
+                        a2 += flushI16x8(@as(I16x8, @as(I8x8, q2[k..][0..8].*)) * wv0 + @as(I16x8, @as(I8x8, q2[k + 8 ..][0..8].*)) * wv1);
+                        a3 += flushI16x8(@as(I16x8, @as(I8x8, q3[k..][0..8].*)) * wv0 + @as(I16x8, @as(I8x8, q3[k + 8 ..][0..8].*)) * wv1);
+                    }
+                } else {
+                    var k: usize = 0;
+                    while (k < np) : (k += 16) {
+                        const wv: I16x16 = @as(I8x16, wa[k..][0..16].*);
+                        a0 += @as(I16x16, @as(I8x16, q0[k..][0..16].*)) * wv;
+                        a1 += @as(I16x16, @as(I8x16, q1[k..][0..16].*)) * wv;
+                        a2 += @as(I16x16, @as(I8x16, q2[k..][0..16].*)) * wv;
+                        a3 += @as(I16x16, @as(I8x16, q3[k..][0..16].*)) * wv;
+                    }
                 }
                 const sa = l.scales[j];
                 const ba = l.bias[j];
@@ -639,7 +771,7 @@ const StuLayer = struct {
 };
 
 const ConvNeXtBlock = struct {
-    dw_w: []const f32,
+    dw_w: []const f32, // Transposed to [7][dim] at load time for contiguous SIMD FMA
     dw_b: []const f32,
     norm_w: []const f32,
     norm_b: []const f32,
@@ -647,8 +779,13 @@ const ConvNeXtBlock = struct {
     pw2: Linear,
     gamma: []const f32,
     fn init(r: *Reader, dim: usize, hid: usize) !ConvNeXtBlock {
+        const raw_dw = r.vec(dim * 7);
+        const dw_t = try r.a.alloc(f32, 7 * dim);
+        for (0..dim) |c| {
+            for (0..7) |k| dw_t[k * dim + c] = raw_dw[c * 7 + k];
+        }
         return .{
-            .dw_w = r.vec(dim * 7),
+            .dw_w = dw_t,
             .dw_b = r.vec(dim),
             .norm_w = r.vec(dim),
             .norm_b = r.vec(dim),
@@ -667,7 +804,8 @@ const ConvNeXtBlock = struct {
                 const ti: isize = @as(isize, @intCast(i)) + (@as(isize, @intCast(k)) - 3) * @as(isize, @intCast(dil));
                 if (ti >= 0 and ti < @as(isize, @intCast(T))) {
                     const src = x[@as(usize, @intCast(ti)) * dim ..][0..dim];
-                    for (0..dim) |c| dst[c] += src[c] * b.dw_w[c * 7 + k];
+                    const wk = b.dw_w[k * dim ..][0..dim];
+                    for (0..dim) |c| dst[c] += src[c] * wk[c];
                 }
             }
         }
@@ -1799,10 +1937,10 @@ fn synthesizeClause(
             const mw1 = e.mel_mat_w[k][1];
 
             const lm = (f_row[m0] * mw0 + f_row[m1] * mw1) + e.log_gain + bound(mag_row[k], -3.5, 3.5);
-            const mag = @exp(bound(lm, -11.0, 4.5));
-            const dphi = 0.85 * math.tanh(ph_row[k]);
-            const cd = @cos(dphi);
-            const sd = @sin(dphi);
+            const mag = fastExpF32(bound(lm, -11.0, 4.5));
+            const dphi = 0.85 * fastTanhF32(ph_row[k]);
+            const cd = fastCosSmall(dphi);
+            const sd = fastSinSmall(dphi);
 
             const p_h_raw = bound(mix_sig[m0] * mw0 + mix_sig[m1] * mw1, 0.0, 1.0) * vt;
             const p_h = @min(p_h_raw, e.hcap_480[k]);
@@ -2165,9 +2303,11 @@ pub const Stream = struct {
     next_nz: [240]f32,
     ola_y: [240]f32,
     ola_w: [240]f32,
+    lim_tail: [120]f32,
     wsola: WsolaState,
     has_prev: bool,
     has_next: bool,
+    has_lim_tail: bool,
     started_clause_audio: bool,
     limiter_fw: f32,
 
@@ -2203,9 +2343,11 @@ pub const Stream = struct {
         @memset(&s.next_nz, 0.0);
         @memset(&s.ola_y, 0.0);
         @memset(&s.ola_w, 0.0);
+        @memset(&s.lim_tail, 0.0);
         s.wsola.reset();
         s.has_prev = false;
         s.has_next = false;
+        s.has_lim_tail = false;
         s.started_clause_audio = false;
         s.limiter_fw = LIMITER_CEIL;
     }
@@ -2238,8 +2380,8 @@ pub const Stream = struct {
 
             if (s.cancelled.load(.acquire)) return error.Cancelled;
 
-            // Adaptive hop sizing: tiny 16-frame first hop for <10 ms TTFA, then ramp to 64/128
-            // frames to eliminate 3.5x redundant ConvNeXt halo compute on steady-state streaming.
+            // Adaptive hop sizing: tiny 16-frame first hop for <10 ms TTFA, then ramp to 64/256
+            // frames to minimize redundant ConvNeXt halo compute on steady-state streaming.
             const T = s.plan.T;
             const t0 = s.frame_pos;
             const hop_frames: usize = if (t0 == 0)
@@ -2247,7 +2389,7 @@ pub const Stream = struct {
             else if (t0 < 64)
                 64
             else
-                128;
+                256;
             const t1 = @min(T, t0 + hop_frames);
             const n_fr = t1 - t0;
             const is_last_hop = (t1 == T);
@@ -2421,10 +2563,10 @@ pub const Stream = struct {
                     const mw0 = e.mel_mat_w[k][0];
                     const mw1 = e.mel_mat_w[k][1];
                     const lm = (f_row[m0] * mw0 + f_row[m1] * mw1) + e.log_gain + bound(mag_row[k], -3.5, 3.5);
-                    const mag = @exp(bound(lm, -11.0, 4.5));
-                    const dphi = 0.85 * math.tanh(ph_row[k]);
-                    const cd = @cos(dphi);
-                    const sd = @sin(dphi);
+                    const mag = fastExpF32(bound(lm, -11.0, 4.5));
+                    const dphi = 0.85 * fastTanhF32(ph_row[k]);
+                    const cd = fastCosSmall(dphi);
+                    const sd = fastSinSmall(dphi);
                     const p_h_raw = bound(mix_sig[m0] * mw0 + mix_sig[m1] * mw1, 0.0, 1.0) * vt;
                     const p_h = @min(p_h_raw, e.hcap_480[k]);
                     const p_n = bound(1.0 - p_h, 0.0, 1.0);
@@ -2455,10 +2597,16 @@ pub const Stream = struct {
             @memcpy(&s.ola_y, y_acc[n_fr * 240 ..][0..240]);
             @memcpy(&s.ola_w, w_acc[n_fr * 240 ..][0..240]);
 
-            // Extract finalized samples for this hop: [120 .. 120 + n_fr*240)
-            const y_hop = try a.alloc(f32, n_fr * 240);
+            // Extract ONLY 100%-finalized samples (all overlapping STFT frames summed):
+            //   - Hop 0 (t0 == 0): skip leading 120-sample pre-window pad -> [120 .. n_fr*240)
+            //   - Middle hops:     s.ola_y seeded [0..240], so [0 .. n_fr*240) is fully summed!
+            //   - Final hop:       append trailing 120 samples -> end at n_fr*240 + 120
+            // Total across all hops is identically T*240 samples with zero half-windowed boundaries!
+            const ola_start: usize = if (t0 == 0) 120 else 0;
+            const ola_end: usize = if (is_last_hop) n_fr * 240 + 120 else n_fr * 240;
+            const y_hop = try a.alloc(f32, ola_end - ola_start);
             for (0..y_hop.len) |i| {
-                const v = y_acc[120 + i] / @max(w_acc[120 + i], 1e-7);
+                const v = y_acc[ola_start + i] / @max(w_acc[ola_start + i], 1e-7);
                 y_hop[i] = if (math.isFinite(v)) bound(v, -1.0, 1.0) else 0.0;
             }
             s.frame_pos = t1;
@@ -2479,8 +2627,8 @@ pub const Stream = struct {
                     is_last_hop,
                 )
             else blk: {
-                const hop_start_s = t0 * 240;
-                const hop_end_s = t1 * 240;
+                const hop_start_s: usize = if (t0 == 0) 0 else t0 * 240 - 120;
+                const hop_end_s: usize = hop_start_s + y_hop.len;
                 while (s.plan_mark_idx < s.plan.marks.len and (is_last_hop or s.plan.marks[s.plan_mark_idx].sample_offset < hop_end_s)) : (s.plan_mark_idx += 1) {
                     const src_m = s.plan.marks[s.plan_mark_idx];
                     try hop_marks_list.append(a, .{
@@ -2495,14 +2643,15 @@ pub const Stream = struct {
             const n_m = hop_marks.len;
             if (y_timed.len == 0) continue;
 
-            // Trim leading silence only before clause audio begins
+            // Trim leading silence only before clause audio begins (keep 240-sample frame alignment with one-shot)
             var trim_l: usize = 0;
             if (!s.started_clause_audio) {
-                const nf_t = y_timed.len / 240;
+                const align_off: usize = if (t0 == 0 or s.plan.wsola_factor > 1.01 or y_timed.len < 360) 0 else 120;
+                const nf_t = (y_timed.len - align_off) / 240;
                 var first_a: usize = nf_t;
                 for (0..nf_t) |fi| {
                     var pwr: f32 = 0.0;
-                    for (y_timed[fi * 240 ..][0..240]) |v| pwr += v * v;
+                    for (y_timed[align_off + fi * 240 ..][0..240]) |v| pwr += v * v;
                     if (pwr > 240.0 * 1e-6) {
                         first_a = fi;
                         break;
@@ -2513,7 +2662,7 @@ pub const Stream = struct {
                     if (n_m > 0) s.plan_mark_idx = m_start;
                     continue;
                 }
-                trim_l = (first_a -| 2) * 240;
+                trim_l = align_off + (first_a -| 2) * 240;
             }
             var out_slice = y_timed[trim_l..];
             if (out_slice.len == 0) continue;
@@ -2529,40 +2678,59 @@ pub const Stream = struct {
                 for (0..fade) |i| out_slice[out_slice.len - 1 - i] *= fl(i) / fl(fade);
             }
 
-            // Apply calibrated -16 LUFS gain + smooth lookahead limiter carrying limiter_fw across hops
+            // Apply calibrated -16 LUFS gain + seamless cross-hop 5 ms lookahead limiter!
+            // Prepend previous hop's 120-sample lookahead tail so backward envelope sees into next hop
+            // (eliminates any gain step discontinuity when a transient peak occurs right after a hop boundary).
             for (out_slice) |*v| v.* *= MAKEUP_GAIN;
-            const env = try a.alloc(f32, out_slice.len);
+            const had_tail = s.has_lim_tail;
+            const prefix_len: usize = if (had_tail) 120 else 0;
+            const lim_in = try a.alloc(f32, prefix_len + out_slice.len);
+            if (had_tail) @memcpy(lim_in[0..120], &s.lim_tail);
+            @memcpy(lim_in[prefix_len..], out_slice);
+
+            const env = try a.alloc(f32, lim_in.len);
             const att_b: f32 = 0.975;
             const rel_f: f32 = 0.9993;
             var lim_bk: f32 = LIMITER_CEIL;
-            var bi: usize = out_slice.len;
+            var bi: usize = lim_in.len;
             while (bi > 0) {
                 bi -= 1;
-                lim_bk = @max(@abs(out_slice[bi]), lim_bk * att_b + LIMITER_CEIL * (1.0 - att_b));
+                lim_bk = @max(@abs(lim_in[bi]), lim_bk * att_b + LIMITER_CEIL * (1.0 - att_b));
                 env[bi] = lim_bk;
             }
+
+            const emit_len: usize = if (!is_last_hop and lim_in.len > 120) blk_e: {
+                @memcpy(&s.lim_tail, lim_in[lim_in.len - 120 ..][0..120]);
+                s.has_lim_tail = true;
+                break :blk_e lim_in.len - 120;
+            } else blk_e: {
+                s.has_lim_tail = false;
+                break :blk_e lim_in.len;
+            };
+
             var fw = s.limiter_fw;
-            for (0..out_slice.len) |i| {
+            for (0..emit_len) |i| {
                 fw = @max(env[i], fw * rel_f + LIMITER_CEIL * (1.0 - rel_f));
                 const g: f32 = if (fw > LIMITER_CEIL) LIMITER_CEIL / fw else 1.0;
-                out_slice[i] = bound(out_slice[i] * g * s.params.volume, -0.995, 0.995);
+                lim_in[i] = bound(lim_in[i] * g * s.params.volume, -0.995, 0.995);
             }
             s.limiter_fw = fw;
 
             const cur_ends_sent = s.chunk_idx > 0 and s.chunks[s.chunk_idx - 1].ends_sentence;
             const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len and cur_ends_sent) 840 else 0;
-            const pcm16 = try heap.alloc(i16, out_slice.len + gap_s);
-            for (out_slice, 0..) |v, i| pcm16[i] = @intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0));
-            if (gap_s > 0) @memset(pcm16[out_slice.len..], 0);
+            const pcm16 = try heap.alloc(i16, emit_len + gap_s);
+            for (lim_in[0..emit_len], 0..) |v, i| pcm16[i] = @intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0));
+            if (gap_s > 0) @memset(pcm16[emit_len..], 0);
             s.cur_pcm = pcm16;
 
             if (s.indexed and n_m > 0) {
                 const mk = try heap.alloc(OratorPlaybackMark, n_m);
                 for (hop_marks, 0..) |m, i| {
+                    const adj = (m.sample_offset -| trim_l) + prefix_len;
                     mk[i] = .{
                         .start_byte = m.start_byte,
                         .end_byte = m.end_byte,
-                        .sample_offset = s.total_emitted + @min(out_slice.len - 1, m.sample_offset -| trim_l),
+                        .sample_offset = s.total_emitted + @min(emit_len -| 1, adj),
                     };
                 }
                 s.cur_marks = mk;
@@ -2836,9 +3004,11 @@ fn startStreamImpl(
         .next_nz = std.mem.zeroes([240]f32),
         .ola_y = std.mem.zeroes([240]f32),
         .ola_w = std.mem.zeroes([240]f32),
+        .lim_tail = std.mem.zeroes([120]f32),
         .wsola = WsolaState.init(),
         .has_prev = false,
         .has_next = false,
+        .has_lim_tail = false,
         .started_clause_audio = false,
         .limiter_fw = LIMITER_CEIL,
         .cur_pcm = &.{},
