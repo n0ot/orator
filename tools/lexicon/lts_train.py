@@ -18,7 +18,7 @@ EXTRA_LEXICON: dict[str, str] = {
     "zig": "Z IH1 G",
     "orator": "AO1 R AH0 T ER0",
     "lector": "L EH1 K T ER0",
-    "kokoro": "K OW1 K OW0 R OW0",
+    "kokoro": "K UH0 K AO1 R OW0",
     "github": "G IH1 T HH AH2 B",
     "json": "JH EY1 S AA0 N",
     "yaml": "Y AE1 M AH0 L",

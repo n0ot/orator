@@ -1207,10 +1207,10 @@ fn isFunctionWord(w: []const u8) bool {
     const fw = [_][]const u8{
         "a",     "an",   "the",   "and",  "or",   "but", "in",  "on",    "at",   "to",
         "for",   "of",   "with",  "by",   "from", "as",  "is",  "am",    "are",  "was",
-        "were",  "be",   "been",  "it",   "its",  "he",  "she", "they",  "them", "we",
-        "us",    "you",  "your",  "my",   "his",  "her", "our", "their", "this", "that",
-        "into",  "onto", "than",  "then", "if",   "so",  "of",  "at",    "can",  "could",
-        "would", "will", "shall", "have", "has",  "had", "do",  "does",  "did",
+        "were",  "be",   "been",  "it",   "its",  "i",   "me",  "he",    "him",  "she",
+        "they",  "them", "we",    "us",   "you",  "your","my",  "his",   "her",  "our",
+        "their", "this", "that",  "into", "onto", "than","then","if",    "so",   "can",
+        "could", "would","will",  "shall","have", "has", "had", "do",    "does", "did",
     };
     for (fw) |f| {
         if (std.mem.eql(u8, w, f)) return true;
@@ -1280,9 +1280,23 @@ fn appendWordPhonemes(
         }
     }
 
-    // Layer 2a: Context homographs
+    // Layer 2a: Context homographs and explicit lexical overrides
     if (lookupHomograph(word_lower, prev_word)) |pron| {
         try appendPronString(allocator, voice, out, pron, is_phrase_start);
+        return;
+    }
+    if (std.mem.eql(u8, word_lower, "kokoro")) {
+        try appendPronString(allocator, voice, out, "K UH0 K AO1 R OW0", is_phrase_start);
+        return;
+    }
+    if (std.mem.eql(u8, word_lower, "cutoff")) {
+        try appendPronString(allocator, voice, out, "K AH1 T", is_phrase_start);
+        try appendPronString(allocator, voice, out, "AO1 F", false);
+        return;
+    }
+    if (std.mem.eql(u8, word_lower, "cutoffs")) {
+        try appendPronString(allocator, voice, out, "K AH1 T", is_phrase_start);
+        try appendPronString(allocator, voice, out, "AO1 F S", false);
         return;
     }
 

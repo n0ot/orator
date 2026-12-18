@@ -1470,7 +1470,7 @@ pub const Engine = struct {
             const hz = 12000.0 * @as(f64, @floatFromInt(k)) / 240.0;
             const ramp_k = @min(@max((hz - @as(f64, e.fc_lo)) / @max(@as(f64, e.fc_hi - e.fc_lo), 100.0), 0.0), 1.0);
             e.w_klt_480[k] = @floatCast(0.5 + 0.5 * @cos(math.pi * ramp_k));
-            const ramp_h = @min(@max((hz - 3600.0) / 2400.0, 0.0), 1.0);
+            const ramp_h = @min(@max((hz - 2200.0) / 2000.0, 0.0), 1.0);
             e.hcap_480[k] = @floatCast(0.5 + 0.5 * @cos(math.pi * ramp_h));
 
             if (hz <= centers[0]) {
@@ -1906,18 +1906,20 @@ fn synthesizeClause(
 const TextChunk = struct {
     start: usize,
     end: usize,
+    ends_sentence: bool,
 };
 
 fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
     var list: std.ArrayList(TextChunk) = .empty;
     var pos: usize = 0;
-    const max_chunk: usize = 160; // ~1.5-2s max clause keeps even punctuation-free run-on TTFA < 12 ms
+    const max_chunk: usize = 400; // Keeps real sentences intact while still streaming eagerly on . ! ? \n
     while (pos < text.len) {
         while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\n' or text[pos] == '\r')) pos += 1;
         if (pos >= text.len) break;
         const start = pos;
         const limit = @min(text.len, start + max_chunk);
         var split: usize = limit;
+        var ends_sentence = false;
 
         // 1. Prefer sentence boundary (. ! ? \n) within [start+12 .. limit]
         var found_sent: ?usize = null;
@@ -1939,6 +1941,7 @@ fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
         }
         if (found_sent) |fs| {
             split = fs;
+            ends_sentence = true;
         } else if (limit < text.len) {
             // 2. Otherwise break cleanly at last clause punctuation or whitespace before limit
             var best_clause: ?usize = null;
@@ -1962,7 +1965,7 @@ fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
                 }
             }
         }
-        try list.append(a, .{ .start = start, .end = split });
+        try list.append(a, .{ .start = start, .end = split, .ends_sentence = ends_sentence });
         pos = split;
     }
     return list.toOwnedSlice(a);
@@ -2519,7 +2522,8 @@ pub const Stream = struct {
             }
             s.limiter_fw = fw;
 
-            const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len) 840 else 0;
+            const cur_ends_sent = s.chunk_idx > 0 and s.chunks[s.chunk_idx - 1].ends_sentence;
+            const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len and cur_ends_sent) 840 else 0;
             const pcm16 = try heap.alloc(i16, out_slice.len + gap_s);
             for (out_slice, 0..) |v, i| pcm16[i] = @intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0));
             if (gap_s > 0) @memset(pcm16[out_slice.len..], 0);
@@ -2693,7 +2697,7 @@ pub export fn orator_synthesize(
         if (res.pcm.len == 0) continue;
         all.ensureUnusedCapacity(heap, res.pcm.len + 840) catch return ORATOR_ERR_OOM;
         for (res.pcm) |v| all.appendAssumeCapacity(@intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0)));
-        if (ci + 1 < chunks.len) {
+        if (ci + 1 < chunks.len and ch.ends_sentence) {
             for (0..840) |_| all.appendAssumeCapacity(0);
         }
     }

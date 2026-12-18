@@ -124,4 +124,20 @@ test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, a
         try std.testing.expectEqual(@as(usize, 0), hard_zero_drops);
         try std.testing.expect(max_jump < 18000);
     }
+
+    // 6. Frontend lexical & stress regressions ("I" unstressed, "Kokoro", "cutoff")
+    var entries: [256]student_index.Entry = undefined;
+    var spans: [64]student_index.Span = undefined;
+    var sc: usize = 0;
+    const sample = "The first thing I noticed about Kokoro cutoff.";
+    const n_ent = student_index.index(e.front, sample.ptr, sample.len, &entries, entries.len, &spans, spans.len, &sc);
+    try std.testing.expect(n_ent > 10 and sc >= 8);
+    // "I" is span index 3 -> AY0 (phone 7, stress 0)
+    try std.testing.expectEqual(@as(u8, 7), entries[spans[3].row].phone);
+    try std.testing.expectEqual(@as(u8, 0), entries[spans[3].row].stress);
+    // "Kokoro" is span index 6 -> K0 UH0 K0 AO1 R0 OW0 (phone 34 = UH, stress 0)
+    try std.testing.expectEqual(@as(u8, 34), entries[spans[6].row + 1].phone);
+    try std.testing.expectEqual(@as(u8, 0), entries[spans[6].row + 1].stress);
+    // "cutoff" is span index 7 -> K0 AH1 T0 |0 AO1 F0 (word boundary phone 41 between T and AO)
+    try std.testing.expectEqual(@as(u8, 41), entries[spans[7].row + 3].phone);
 }

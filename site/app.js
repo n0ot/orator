@@ -3,7 +3,7 @@
 
   const SAMPLE_RATE = 24000;
   const PULL_SAMPLES = 4800;       // 200 ms WASM pull batch
-  const FLUSH_MIN_SAMPLES = 72000; // Buffer up to 3.0 s into a single uninterrupted AudioBuffer
+  const FLUSH_MIN_SAMPLES = 24000; // Flush on sentence silence after 1.0 s for faster start
   const FLUSH_MAX_SAMPLES = 120000; // Hard cap 5.0 s per buffer on very long texts
 
   const PRESETS = {
