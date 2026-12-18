@@ -1139,6 +1139,209 @@ fn applySonicWsola(
     return res;
 }
 
+/// Stateful streaming Pitch-Synchronous WSOLA: preserves Hann overlap-add tail,
+/// pitch-correlation reference, and unconsumed input tail seamlessly across hops
+/// so streamed fast speech (>1.3x) has zero hop-boundary clicks or dropped samples.
+const WsolaState = struct {
+    in_buf: std.ArrayList(f32),
+    base_sample: usize,
+    ip_nom: f64,
+    started: bool,
+    prev_P: usize,
+    ref_avail: usize,
+    ref_buf: [320]f32,
+    ola_y: [320]f32,
+    ola_w: [320]f32,
+
+    fn init() WsolaState {
+        return .{
+            .in_buf = .empty,
+            .base_sample = 0,
+            .ip_nom = 0.0,
+            .started = false,
+            .prev_P = 160,
+            .ref_avail = 0,
+            .ref_buf = std.mem.zeroes([320]f32),
+            .ola_y = std.mem.zeroes([320]f32),
+            .ola_w = std.mem.zeroes([320]f32),
+        };
+    }
+
+    fn reset(w: *WsolaState) void {
+        w.in_buf.clearRetainingCapacity();
+        w.base_sample = 0;
+        w.ip_nom = 0.0;
+        w.started = false;
+        w.prev_P = 160;
+        w.ref_avail = 0;
+        @memset(&w.ref_buf, 0.0);
+        @memset(&w.ola_y, 0.0);
+        @memset(&w.ola_w, 0.0);
+    }
+
+    fn deinit(w: *WsolaState) void {
+        w.in_buf.deinit(heap);
+    }
+
+    fn processHop(
+        w: *WsolaState,
+        a: Alloc,
+        y_hop: []const f32,
+        f_in: []const f32,
+        T: usize,
+        factor: f32,
+        plan_marks: []const OratorPlaybackMark,
+        plan_mark_idx: *usize,
+        out_marks: *std.ArrayList(OratorPlaybackMark),
+        is_last_hop: bool,
+    ) ![]f32 {
+        @setFloatMode(.optimized);
+        try w.in_buf.appendSlice(heap, y_hop);
+        const y = w.in_buf.items;
+        const n = y.len;
+        if (n < 640 and !is_last_hop) return &.{};
+
+        const out_cap: usize = @as(usize, @intFromFloat(@ceil(fl(n) / factor))) + 4096;
+        const out_buf = try a.alloc(f32, out_cap);
+        const w_buf = try a.alloc(f32, out_cap);
+        @memset(out_buf, 0.0);
+        @memset(w_buf, 0.0);
+
+        // Pre-seed OLA right-half tail from previous hop for seamless C1 continuity
+        if (w.started) {
+            @memcpy(out_buf[0..w.prev_P], w.ola_y[0..w.prev_P]);
+            @memcpy(w_buf[0..w.prev_P], w.ola_w[0..w.prev_P]);
+        }
+
+        var op: usize = 0;
+        var ip_loc: f64 = w.ip_nom - @as(f64, @floatFromInt(w.base_sample));
+        if (ip_loc < 0.0) ip_loc = 0.0;
+        var win_scratch: [640]f32 = undefined;
+
+        while (@as(usize, @intFromFloat(ip_loc)) + 512 < n and op + 768 < out_cap) {
+            const fi = @min(T - 1, @as(usize, @intFromFloat(@max(0.0, w.ip_nom) / 240.0)));
+            const v = f_in[fi * 67 + 66];
+            const f0 = bound(f_in[fi * 67 + 65], 70.0, 260.0);
+            const P_raw: usize = if (v > 0.4) @intFromFloat(@round(24000.0 / f0)) else 144;
+            const P: usize = @max(96, @min(320, P_raw));
+            const L: usize = 2 * P;
+            const hs: usize = P;
+
+            var ia: usize = @intFromFloat(@round(ip_loc));
+            if (w.started and w.ref_avail >= 64) {
+                const cmp_len = @min(P, w.ref_avail);
+                const ref = w.ref_buf[0..cmp_len];
+                var ref_e: f32 = 0.0;
+                for (ref) |rv| ref_e += rv * rv;
+                if (ref_e > 1e-8 and ia + L < n) {
+                    const search: isize = @intCast(@min(P / 2, 110));
+                    const lo_d: isize = @max(-search, -@as(isize, @intCast(ia)));
+                    const hi_d: isize = @min(search, @as(isize, @intCast(n - L - 1)) - @as(isize, @intCast(ia)));
+                    var best_d: isize = 0;
+                    var best_c: f32 = -1e9;
+                    var d: isize = lo_d;
+                    while (d <= hi_d) : (d += 2) {
+                        const start_u: usize = @intCast(@as(isize, @intCast(ia)) + d);
+                        const seg = y[start_u..][0..cmp_len];
+                        var dot: f32 = 0.0;
+                        var se: f32 = 0.0;
+                        for (0..cmp_len) |k| {
+                            dot += ref[k] * seg[k];
+                            se += seg[k] * seg[k];
+                        }
+                        const c = dot / (@sqrt(se * ref_e) + 1e-9);
+                        if (c > best_c) {
+                            best_c = c;
+                            best_d = d;
+                        }
+                    }
+                    for ([2]isize{ best_d - 1, best_d + 1 }) |rd| {
+                        if (rd >= lo_d and rd <= hi_d) {
+                            const start_u: usize = @intCast(@as(isize, @intCast(ia)) + rd);
+                            const seg = y[start_u..][0..cmp_len];
+                            var dot: f32 = 0.0;
+                            var se: f32 = 0.0;
+                            for (0..cmp_len) |k| {
+                                dot += ref[k] * seg[k];
+                                se += seg[k] * seg[k];
+                            }
+                            const c = dot / (@sqrt(se * ref_e) + 1e-9);
+                            if (c > best_c) {
+                                best_c = c;
+                                best_d = rd;
+                            }
+                        }
+                    }
+                    ia = @intCast(@as(isize, @intCast(ia)) + best_d);
+                }
+            }
+            if (ia + L >= n) break;
+
+            const next_ip_global = w.ip_nom + @as(f64, @floatFromInt(hs)) * @as(f64, factor);
+            while (plan_mark_idx.* < plan_marks.len) {
+                const src_m = plan_marks[plan_mark_idx.*];
+                const mo: f64 = @floatFromInt(src_m.sample_offset);
+                if (mo > next_ip_global) break;
+                const frac = if (next_ip_global > w.ip_nom) @min(@max((mo - w.ip_nom) / (next_ip_global - w.ip_nom), 0.0), 1.0) else 0.0;
+                try out_marks.append(a, .{
+                    .start_byte = src_m.start_byte,
+                    .end_byte = src_m.end_byte,
+                    .sample_offset = op + @as(usize, @intFromFloat(frac * @as(f64, @floatFromInt(hs)))),
+                });
+                plan_mark_idx.* += 1;
+            }
+
+            const inv_lm1: f64 = TAU / @as(f64, @floatFromInt(L - 1));
+            for (0..L) |k| win_scratch[k] = @floatCast(0.5 - 0.5 * @cos(inv_lm1 * @as(f64, @floatFromInt(k))));
+            for (0..L) |k| {
+                const wv = win_scratch[k];
+                out_buf[op + k] += y[ia + k] * wv;
+                w_buf[op + k] += wv;
+            }
+
+            w.started = true;
+            w.prev_P = P;
+            const ref_start = ia + P;
+            w.ref_avail = @min(@as(usize, 320), n -| ref_start);
+            if (w.ref_avail > 0) @memcpy(w.ref_buf[0..w.ref_avail], y[ref_start..][0..w.ref_avail]);
+            op += hs;
+            w.ip_nom = next_ip_global;
+            ip_loc = w.ip_nom - @as(f64, @floatFromInt(w.base_sample));
+        }
+
+        if (w.started) {
+            @memcpy(w.ola_y[0..w.prev_P], out_buf[op..][0..w.prev_P]);
+            @memcpy(w.ola_w[0..w.prev_P], w_buf[op..][0..w.prev_P]);
+        }
+
+        // Keep 320 samples of lookback before ip_loc for the next hop's correlation search
+        const keep_from: usize = @as(usize, @intFromFloat(@max(0.0, ip_loc))) -| 320;
+        if (keep_from > 0 and keep_from <= w.in_buf.items.len) {
+            const rem = w.in_buf.items.len - keep_from;
+            std.mem.copyForwards(f32, w.in_buf.items[0..rem], w.in_buf.items[keep_from..]);
+            w.in_buf.items.len = rem;
+            w.base_sample += keep_from;
+        }
+
+        if (is_last_hop) {
+            while (plan_mark_idx.* < plan_marks.len) {
+                const src_m = plan_marks[plan_mark_idx.*];
+                try out_marks.append(a, .{
+                    .start_byte = src_m.start_byte,
+                    .end_byte = src_m.end_byte,
+                    .sample_offset = if (op > 0) op - 1 else 0,
+                });
+                plan_mark_idx.* += 1;
+            }
+        }
+
+        if (op == 0) return &.{};
+        const res = try a.alloc(f32, op);
+        for (0..op) |i| res[i] = out_buf[i] / @max(w_buf[i], 1e-6);
+        return res;
+    }
+};
+
 // ============================================================================
 // Transparent -16 LUFS Loudness Calibration + O(N) 4 ms Lookahead Peak Limiter
 // ============================================================================
@@ -1958,6 +2161,7 @@ pub const Stream = struct {
     prev_nz: [240]f32,
     ola_y: [240]f32,
     ola_w: [240]f32,
+    wsola: WsolaState,
     has_prev: bool,
     started_clause_audio: bool,
     limiter_fw: f32,
@@ -1971,6 +2175,7 @@ pub const Stream = struct {
     total_emitted: usize,
 
     fn deinit(s: *Stream) void {
+        s.wsola.deinit();
         s.plan.deinit();
         if (s.cur_pcm.len > 0) heap.free(s.cur_pcm);
         if (s.cur_marks.len > 0) heap.free(s.cur_marks);
@@ -1990,6 +2195,7 @@ pub const Stream = struct {
         @memset(&s.prev_nz, 0.0);
         @memset(&s.ola_y, 0.0);
         @memset(&s.ola_w, 0.0);
+        s.wsola.reset();
         s.has_prev = false;
         s.started_clause_audio = false;
         s.limiter_fw = LIMITER_CEIL;
@@ -2227,27 +2433,37 @@ pub const Stream = struct {
             }
             s.frame_pos = t1;
 
-            // Collect marks belonging to [t0*240 .. t1*240) (or all remaining marks on last hop)
-            const hop_start_s = t0 * 240;
-            const hop_end_s = t1 * 240;
+            // Collect/remap marks and run stateful streaming WSOLA when rate > 1.3
             const m_start = s.plan_mark_idx;
-            while (s.plan_mark_idx < s.plan.marks.len and (is_last_hop or s.plan.marks[s.plan_mark_idx].sample_offset < hop_end_s)) : (s.plan_mark_idx += 1) {}
-            const n_m = s.plan_mark_idx - m_start;
-            const hop_marks = try a.alloc(OratorPlaybackMark, n_m);
-            for (0..n_m) |i| {
-                const src_m = s.plan.marks[m_start + i];
-                hop_marks[i] = .{
-                    .start_byte = src_m.start_byte,
-                    .end_byte = src_m.end_byte,
-                    .sample_offset = src_m.sample_offset -| hop_start_s,
-                };
-            }
-
-            // Optional Sonic WSOLA on this hop when rate > 1.3
+            var hop_marks_list: std.ArrayList(OratorPlaybackMark) = .empty;
             const y_timed = if (s.plan.wsola_factor > 1.01)
-                try applySonicWsola(a, y_hop, s.plan.f_in[t0 * 67 ..][0 .. n_fr * 67], n_fr, s.plan.wsola_factor, hop_marks)
-            else
-                y_hop;
+                try s.wsola.processHop(
+                    a,
+                    y_hop,
+                    s.plan.f_in,
+                    T,
+                    s.plan.wsola_factor,
+                    s.plan.marks,
+                    &s.plan_mark_idx,
+                    &hop_marks_list,
+                    is_last_hop,
+                )
+            else blk: {
+                const hop_start_s = t0 * 240;
+                const hop_end_s = t1 * 240;
+                while (s.plan_mark_idx < s.plan.marks.len and (is_last_hop or s.plan.marks[s.plan_mark_idx].sample_offset < hop_end_s)) : (s.plan_mark_idx += 1) {
+                    const src_m = s.plan.marks[s.plan_mark_idx];
+                    try hop_marks_list.append(a, .{
+                        .start_byte = src_m.start_byte,
+                        .end_byte = src_m.end_byte,
+                        .sample_offset = src_m.sample_offset -| hop_start_s,
+                    });
+                }
+                break :blk y_hop;
+            };
+            const hop_marks = hop_marks_list.items;
+            const n_m = hop_marks.len;
+            if (y_timed.len == 0) continue;
 
             // Trim leading silence only before clause audio begins
             var trim_l: usize = 0;
@@ -2586,6 +2802,7 @@ fn startStreamImpl(
         .prev_nz = std.mem.zeroes([240]f32),
         .ola_y = std.mem.zeroes([240]f32),
         .ola_w = std.mem.zeroes([240]f32),
+        .wsola = WsolaState.init(),
         .has_prev = false,
         .started_clause_audio = false,
         .limiter_fw = LIMITER_CEIL,

@@ -2,7 +2,9 @@
   "use strict";
 
   const SAMPLE_RATE = 24000;
-  const CHUNK_SAMPLES = 2400; // 100 ms streaming chunks
+  const PULL_SAMPLES = 4800;       // 200 ms WASM pull batch
+  const FLUSH_MIN_SAMPLES = 72000; // Buffer up to 3.0 s into a single uninterrupted AudioBuffer
+  const FLUSH_MAX_SAMPLES = 120000; // Hard cap 5.0 s per buffer on very long texts
 
   const PRESETS = {
     story:
@@ -66,7 +68,6 @@
   function populateVoices() {
     const count = Number(wasm.orator_voice_count(engine));
     if (count <= 0) return;
-    // OratorVoiceInfo is 4 pointers + 1 u32 on wasm32 = 20 bytes
     const infoPtr = wasm.orator_wasm_alloc(32);
     if (!infoPtr) return;
     voiceSelect.innerHTML = "";
@@ -94,6 +95,7 @@
     }
     for (const src of activeSources) {
       try {
+        src.onended = null;
         src.stop();
         src.disconnect();
       } catch (_) {}
@@ -103,15 +105,71 @@
     if (announce) setStatus("Stopped.");
   }
 
-  function ensureAudioContext() {
+  // Must be called synchronously inside a user gesture handler for iOS Safari.
+  // Uses the hardware native sample rate (48 kHz / 44.1 kHz) instead of forcing 24 kHz.
+  function unlockAudioContextSync() {
     if (!audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new Ctx({ sampleRate: SAMPLE_RATE });
+      audioCtx = new Ctx();
     }
     if (audioCtx.state === "suspended") {
-      return audioCtx.resume();
+      audioCtx.resume();
     }
-    return Promise.resolve();
+    // Silent 1-sample prime guarantees iOS Safari audio hardware stays unlocked
+    try {
+      const silent = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+      const node = audioCtx.createBufferSource();
+      node.buffer = silent;
+      node.connect(audioCtx.destination);
+      node.start(0);
+    } catch (_) {}
+  }
+
+  // High-quality 4-tap Catmull-Rom cubic resample to hardware AudioContext sample rate
+  // so multi-buffer playback never triggers per-node iOS CoreAudio resampler resets.
+  function resampleToContextRate(pcm24, targetRate) {
+    if (targetRate === SAMPLE_RATE) return pcm24;
+    const ratio = SAMPLE_RATE / targetRate;
+    const outLen = Math.max(1, Math.round(pcm24.length / ratio));
+    const out = new Float32Array(outLen);
+    const last = pcm24.length - 1;
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const i1 = Math.floor(pos);
+      const t = pos - i1;
+      const i0 = i1 > 0 ? i1 - 1 : 0;
+      const i2 = i1 + 1 <= last ? i1 + 1 : last;
+      const i3 = i1 + 2 <= last ? i1 + 2 : last;
+      const p0 = pcm24[i0];
+      const p1 = pcm24[i1];
+      const p2 = pcm24[i2];
+      const p3 = pcm24[i3];
+      const a0 = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+      const a1 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+      const a2 = -0.5 * p0 + 0.5 * p2;
+      const a3 = p1;
+      const v = ((a0 * t + a1) * t + a2) * t + a3;
+      out[i] = v < -1 ? -1 : v > 1 ? 1 : v;
+    }
+    return out;
+  }
+
+  function concatFloat32(parts, totalLen) {
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (const p of parts) {
+      merged.set(p, off);
+      off += p.length;
+    }
+    return merged;
+  }
+
+  function endsWithSilence(chunk) {
+    if (chunk.length < 240) return false;
+    let energy = 0;
+    const start = chunk.length - 240;
+    for (let i = start; i < chunk.length; i++) energy += chunk[i] * chunk[i];
+    return energy < 240 * 1e-4;
   }
 
   async function speak() {
@@ -124,6 +182,8 @@
     }
 
     stopPlayback(false);
+    unlockAudioContextSync();
+
     const myGen = ++playbackGen;
     stopBtn.disabled = false;
     downloadBtn.disabled = true;
@@ -133,20 +193,22 @@
     const pitch = parseFloat(pitchRange.value);
     const voiceId = voiceSelect.value || "cedar";
 
-    // Select voice
     const vBytes = new TextEncoder().encode(voiceId + "\0");
     const vPtr = wasm.orator_wasm_alloc(vBytes.length);
     new Uint8Array(wasm.memory.buffer, vPtr, vBytes.length).set(vBytes);
     wasm.orator_set_voice(engine, vPtr);
     wasm.orator_wasm_free(vPtr, vBytes.length);
 
-    await ensureAudioContext();
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume();
+    }
     if (myGen !== playbackGen) return;
 
     const encoded = new TextEncoder().encode(text);
     const txtPtr = wasm.orator_wasm_alloc(encoded.length);
     if (!txtPtr) {
       setStatus("Out of WebAssembly memory.", true);
+      stopBtn.disabled = true;
       return;
     }
     new Uint8Array(wasm.memory.buffer, txtPtr, encoded.length).set(encoded);
@@ -162,43 +224,82 @@
     activeStream = stream;
     setStatus("Synthesizing & playing…");
 
-    const f32Ptr = wasm.orator_wasm_alloc(CHUNK_SAMPLES * 4);
-    let nextTime = audioCtx.currentTime + 0.02;
+    const f32Ptr = wasm.orator_wasm_alloc(PULL_SAMPLES * 4);
+    let nextTime = 0;
     let totalSamples = 0;
     let synthMs = 0;
-    let firstMs = null;
+    let firstAudioMs = null;
+
+    let pendingParts = [];
+    let pendingLen = 0;
+    let chunksPulled = 0;
+
+    function flushSegment(isFinal) {
+      if (pendingLen === 0 || myGen !== playbackGen) return;
+      const seg24 = concatFloat32(pendingParts, pendingLen);
+      pendingParts = [];
+      pendingLen = 0;
+
+      // Apply tiny 2 ms edge fade only if we had to split mid-utterance on non-silence
+      if (!isFinal && !endsWithSilence(seg24)) {
+        const fade = Math.min(48, Math.floor(seg24.length / 4));
+        for (let i = 0; i < fade; i++) {
+          seg24[seg24.length - 1 - i] *= i / fade;
+        }
+      }
+
+      const targetRate = audioCtx.sampleRate;
+      const resampled = resampleToContextRate(seg24, targetRate);
+      const buf = audioCtx.createBuffer(1, resampled.length, targetRate);
+      buf.copyToChannel(resampled, 0);
+
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime;
+      if (nextTime === 0 || nextTime < now + 0.04) {
+        nextTime = now + 0.05;
+      }
+      src.start(nextTime);
+      if (firstAudioMs === null) {
+        firstAudioMs = performance.now() - tStart;
+      }
+      nextTime += resampled.length / targetRate;
+      activeSources.push(src);
+    }
 
     try {
       while (myGen === playbackGen) {
         const t0 = performance.now();
-        const got = wasm.orator_wasm_stream_next_f32(stream, f32Ptr, CHUNK_SAMPLES);
-        const dt = performance.now() - t0;
-        synthMs += dt;
-        if (firstMs === null) firstMs = performance.now() - tStart;
+        const got = wasm.orator_wasm_stream_next_f32(stream, f32Ptr, PULL_SAMPLES);
+        synthMs += performance.now() - t0;
 
         if (got <= 0) break;
 
         // Always re-read wasm.memory.buffer after any WASM call in case memory grew
         const chunk = new Float32Array(wasm.memory.buffer, f32Ptr, got).slice();
         lastChunks.push(chunk);
+        pendingParts.push(chunk);
+        pendingLen += got;
         totalSamples += got;
+        chunksPulled++;
 
-        const buf = audioCtx.createBuffer(1, got, SAMPLE_RATE);
-        buf.copyToChannel(chunk, 0);
-        const src = audioCtx.createBufferSource();
-        src.buffer = buf;
-        src.connect(audioCtx.destination);
-        const now = audioCtx.currentTime;
-        if (nextTime < now + 0.005) nextTime = now + 0.005;
-        src.start(nextTime);
-        nextTime += got / SAMPLE_RATE;
-        activeSources.push(src);
-
-        // Yield cooperatively so Stop clicks and UI updates remain instant
-        await new Promise((r) => setTimeout(r, 0));
+        // For short/normal utterances (<3s), buffer into ONE uninterrupted AudioBuffer;
+        // for long texts, flush cleanly on clause silences (or at 5s cap).
+        if (
+          (pendingLen >= FLUSH_MIN_SAMPLES && endsWithSilence(chunk)) ||
+          pendingLen >= FLUSH_MAX_SAMPLES
+        ) {
+          flushSegment(false);
+          await new Promise((r) => setTimeout(r, 0));
+        } else if (chunksPulled % 6 === 0) {
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
+      flushSegment(true);
     } finally {
-      wasm.orator_wasm_free(f32Ptr, CHUNK_SAMPLES * 4);
+      wasm.orator_wasm_free(f32Ptr, PULL_SAMPLES * 4);
       if (activeStream === stream) {
         wasm.orator_stream_close(stream);
         activeStream = 0;
@@ -209,7 +310,7 @@
 
     const durS = totalSamples / SAMPLE_RATE;
     const rtf = synthMs > 0 ? (durS * 1000) / synthMs : 0;
-    mTtfa.textContent = `${(firstMs ?? 0).toFixed(1)} ms`;
+    mTtfa.textContent = `${(firstAudioMs ?? 0).toFixed(1)} ms`;
     mDur.textContent = `${durS.toFixed(2)} s`;
     mSynth.textContent = `${synthMs.toFixed(1)} ms`;
     mRtf.textContent = `${rtf.toFixed(1)}× RT`;
