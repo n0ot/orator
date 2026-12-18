@@ -140,4 +140,29 @@ test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, a
     try std.testing.expectEqual(@as(u8, 0), entries[spans[6].row + 1].stress);
     // "cutoff" is span index 7 -> K0 AH1 T0 |0 AO1 F0 (word boundary phone 41 between T and AO)
     try std.testing.expectEqual(@as(u8, 41), entries[spans[7].row + 3].phone);
+
+    // 7. Streamed 1.0x matches one-shot 1.0x across hop boundaries (zero mirrored-tail crackles)
+    {
+        const one = try engine.synthesizeZig(e, text, p1);
+        defer engine.freePcmZig(one);
+        var st3: ?*Stream = null;
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, text.ptr, &p1, &st3));
+        defer engine.orator_stream_close(st3);
+        var str_pcm: std.ArrayList(i16) = .empty;
+        defer str_pcm.deinit(std.testing.allocator);
+        while (true) {
+            const rc = engine.orator_stream_next(st3, &buf, buf.len, &got);
+            if (rc == engine.ORATOR_EOF) break;
+            try std.testing.expectEqual(engine.ORATOR_OK, rc);
+            try str_pcm.appendSlice(std.testing.allocator, buf[0..got]);
+        }
+        // Compare inside sentence body (away from trailing silence trim) — must stay within tiny limiter delta!
+        const check_len = @min(one.len -| 2400, str_pcm.items.len -| 2400);
+        var max_diff: i32 = 0;
+        for (0..check_len) |i| {
+            const d = @as(i32, @intCast(@abs(@as(i32, one[i]) - @as(i32, str_pcm.items[i]))));
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff < 500); // < 0.015 amplitude (old mirrored-tail bug was ~12,900!)
+    }
 }

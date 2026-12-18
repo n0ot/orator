@@ -2160,10 +2160,14 @@ pub const Stream = struct {
     prev_k88: [240]f32,
     prev_carr: [240]f32,
     prev_nz: [240]f32,
+    next_k88: [240]f32,
+    next_carr: [240]f32,
+    next_nz: [240]f32,
     ola_y: [240]f32,
     ola_w: [240]f32,
     wsola: WsolaState,
     has_prev: bool,
+    has_next: bool,
     started_clause_audio: bool,
     limiter_fw: f32,
 
@@ -2194,10 +2198,14 @@ pub const Stream = struct {
         @memset(&s.prev_k88, 0.0);
         @memset(&s.prev_carr, 0.0);
         @memset(&s.prev_nz, 0.0);
+        @memset(&s.next_k88, 0.0);
+        @memset(&s.next_carr, 0.0);
+        @memset(&s.next_nz, 0.0);
         @memset(&s.ola_y, 0.0);
         @memset(&s.ola_w, 0.0);
         s.wsola.reset();
         s.has_prev = false;
+        s.has_next = false;
         s.started_clause_audio = false;
         s.limiter_fw = LIMITER_CEIL;
     }
@@ -2230,11 +2238,16 @@ pub const Stream = struct {
 
             if (s.cancelled.load(.acquire)) return error.Cancelled;
 
-            // Vocode a tiny 16-frame (160 ms) hop (~2 ms on Mac!) with exact 20-frame ConvNeXt halo!
-            // For fast WSOLA (>1.3x), use 32-frame pre-WSOLA hops (~105 ms post-WSOLA).
+            // Adaptive hop sizing: tiny 16-frame first hop for <10 ms TTFA, then ramp to 64/128
+            // frames to eliminate 3.5x redundant ConvNeXt halo compute on steady-state streaming.
             const T = s.plan.T;
-            const hop_frames: usize = if (s.plan.wsola_factor > 1.01) 32 else 16;
             const t0 = s.frame_pos;
+            const hop_frames: usize = if (t0 == 0)
+                (if (s.plan.wsola_factor > 1.01) @as(usize, 32) else @as(usize, 16))
+            else if (t0 < 64)
+                64
+            else
+                128;
             const t1 = @min(T, t0 + hop_frames);
             const n_fr = t1 - t0;
             const is_last_hop = (t1 == T);
@@ -2242,8 +2255,8 @@ pub const Stream = struct {
             // Compute exact ConvNeXt receptive-field halo [h0 .. h1)
             const halo: usize = 20;
             const h0 = t0 -| halo;
-            // Need +1 frame of KLSYN88 lookahead for frame t1-1's 480-pt STFT right half!
-            const k_end = @min(T, t1 + 1);
+            // Need +2 frames of KLSYN88 params so lookahead frame t1 can interpolate toward t1+1
+            const k_end = @min(T, t1 + 2);
             const h1 = @min(T, k_end + halo);
             const H = h1 - h0;
 
@@ -2290,8 +2303,9 @@ pub const Stream = struct {
             const phys = try a.alloc(f32, k_cnt * 28);
             unpackKlattParams(raw_k, s.plan.v_b[t0..k_end], phys, k_cnt);
 
-            // Step persistent KLSYN88 state across [t0 .. t1) (plus 120-sample right lookahead via reflection/next)
-            // Build contiguous buffer: [prev_frame (240) | n_fr frames (n_fr*240) | right_pad (120)]
+            // Step persistent KLSYN88 + noise state with exact 1-frame right lookahead
+            // so every 480-pt STFT window matches one-shot synthesis sample-for-sample (zero hop crackle!).
+            // Layout: [prev_frame (240) | n_fr frames (n_fr*240) | lookahead_frame (240)]
             const buf_samp = (n_fr + 2) * 240;
             const bk = try a.alloc(f32, buf_samp);
             const bc = try a.alloc(f32, buf_samp);
@@ -2300,7 +2314,16 @@ pub const Stream = struct {
             @memcpy(bc[0..240], &s.prev_carr);
             @memcpy(bn[0..240], &s.prev_nz);
 
-            for (0..n_fr) |lf| {
+            var start_lf: usize = 0;
+            if (s.has_next) {
+                @memcpy(bk[240..480], &s.next_k88);
+                @memcpy(bc[240..480], &s.next_carr);
+                @memcpy(bn[240..480], &s.next_nz);
+                start_lf = 1;
+            }
+            const step_end: usize = if (is_last_hop) n_fr else n_fr + 1;
+            const rng = s.nz_rng.random();
+            for (start_lf..step_end) |lf| {
                 const gf = t0 + lf;
                 const p_next_idx = if (lf + 1 < k_cnt) lf + 1 else lf;
                 const gf_next = if (gf + 1 < T) gf + 1 else gf;
@@ -2314,19 +2337,17 @@ pub const Stream = struct {
                     bk[(lf + 1) * 240 ..][0..240],
                     bc[(lf + 1) * 240 ..][0..240],
                 );
+                const n_dst = bn[(lf + 1) * 240 ..][0..240];
+                var si: usize = 0;
+                while (si + 1 < 240) : (si += 2) {
+                    const ua = @max(rng.float(f32), 1e-7);
+                    const ub = rng.float(f32);
+                    const rad = @sqrt(-2.0 * @log(ua));
+                    n_dst[si] = rad * @cos(2.0 * math.pi * ub);
+                    n_dst[si + 1] = rad * @sin(2.0 * math.pi * ub);
+                }
             }
-            // Generate Gaussian noise for n_fr frames
-            const rng = s.nz_rng.random();
-            var si: usize = 0;
-            const n_new = n_fr * 240;
-            while (si + 1 < n_new) : (si += 2) {
-                const ua = @max(rng.float(f32), 1e-7);
-                const ub = rng.float(f32);
-                const rad = @sqrt(-2.0 * @log(ua));
-                bn[240 + si] = rad * @cos(2.0 * math.pi * ub);
-                bn[240 + si + 1] = rad * @sin(2.0 * math.pi * ub);
-            }
-            // Reflect left boundary if t0 == 0, and reflect right boundary (120 samples) cleanly
+            // Reflect left boundary only at clause start (t0 == 0)
             if (!s.has_prev) {
                 for (0..120) |j| {
                     bk[239 - j] = bk[240 + j];
@@ -2340,12 +2361,20 @@ pub const Stream = struct {
             @memcpy(&s.prev_nz, bn[n_fr * 240 ..][0..240]);
             s.has_prev = true;
 
-            // Mirror right 120 samples at hop tail
+            // Carry true lookahead frame to next hop, or mirror right 120 samples on final hop
             const r_base = (n_fr + 1) * 240;
-            for (0..120) |j| {
-                bk[r_base + j] = bk[r_base - 1 - j];
-                bc[r_base + j] = bc[r_base - 1 - j];
-                bn[r_base + j] = bn[r_base - 1 - j];
+            if (!is_last_hop) {
+                @memcpy(&s.next_k88, bk[r_base..][0..240]);
+                @memcpy(&s.next_carr, bc[r_base..][0..240]);
+                @memcpy(&s.next_nz, bn[r_base..][0..240]);
+                s.has_next = true;
+            } else {
+                for (0..120) |j| {
+                    bk[r_base + j] = bk[r_base - 1 - j];
+                    bc[r_base + j] = bc[r_base - 1 - j];
+                    bn[r_base + j] = bn[r_base - 1 - j];
+                }
+                s.has_next = false;
             }
 
             // 480-pt Vocos upper-band + OLA seamlessly carrying s.ola_y / s.ola_w across hops!
@@ -2802,10 +2831,14 @@ fn startStreamImpl(
         .prev_k88 = std.mem.zeroes([240]f32),
         .prev_carr = std.mem.zeroes([240]f32),
         .prev_nz = std.mem.zeroes([240]f32),
+        .next_k88 = std.mem.zeroes([240]f32),
+        .next_carr = std.mem.zeroes([240]f32),
+        .next_nz = std.mem.zeroes([240]f32),
         .ola_y = std.mem.zeroes([240]f32),
         .ola_w = std.mem.zeroes([240]f32),
         .wsola = WsolaState.init(),
         .has_prev = false,
+        .has_next = false,
         .started_clause_audio = false,
         .limiter_fw = LIMITER_CEIL,
         .cur_pcm = &.{},

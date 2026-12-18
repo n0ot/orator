@@ -164,12 +164,17 @@
     return merged;
   }
 
+  // Require >= 25 ms (600 samples) of true near-zero silence (only hits real inter-sentence gaps,
+  // never mid-word stop closures like /p, t, k/).
   function endsWithSilence(chunk) {
-    if (chunk.length < 240) return false;
-    let energy = 0;
-    const start = chunk.length - 240;
-    for (let i = start; i < chunk.length; i++) energy += chunk[i] * chunk[i];
-    return energy < 240 * 1e-4;
+    if (chunk.length < 600) return false;
+    let peak = 0;
+    const start = chunk.length - 600;
+    for (let i = start; i < chunk.length; i++) {
+      const a = Math.abs(chunk[i]);
+      if (a > peak) peak = a;
+    }
+    return peak < 0.0025;
   }
 
   async function speak() {
