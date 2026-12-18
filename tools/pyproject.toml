@@ -1,0 +1,16 @@
+[project]
+name = "orator-tools"
+version = "1.0.0"
+description = "Lexicon, pronunciation, acoustic training, and weight-export tools for Orator"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.4",
+    "pyloudnorm>=0.1.1",
+]

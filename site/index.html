@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orator — 24 kHz Pure-Zig WebAssembly Speech Synthesizer</title>
+  <meta name="description" content="Try Orator in your browser: an ultra-compact (&lt;3 MB), zero-libc, deterministic 24 kHz speech synthesizer running 100% locally in WebAssembly.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div class="brand">
+        <h1>Orator</h1>
+        <span class="badge">WebAssembly &middot; 24 kHz &middot; &lt;3 MB</span>
+      </div>
+      <p class="subtitle">
+        Ultra-compact, deterministic, pure-Zig text-to-speech running 100% locally in your browser.
+        Nothing you type leaves this device.
+      </p>
+    </header>
+
+    <main>
+      <form id="synth-form" class="card" aria-label="Speech synthesizer controls">
+        <div class="status-bar" role="status" aria-live="polite" id="status">
+          Loading orator.wasm…
+        </div>
+
+        <div class="field">
+          <div class="field-header">
+            <label for="text-input">Text to speak</label>
+            <div class="presets" role="group" aria-label="Sample texts">
+              <button type="button" class="chip" data-preset="story">Story</button>
+              <button type="button" class="chip" data-preset="rain">Rain</button>
+              <button type="button" class="chip" data-preset="tech">Technical</button>
+              <button type="button" class="chip" data-preset="numbers">Numbers</button>
+            </div>
+          </div>
+          <textarea
+            id="text-input"
+            name="text"
+            rows="5"
+            spellcheck="true"
+            placeholder="Type or paste text to synthesize…"
+          >The first thing I noticed was the light. Someone had left a lamp burning in the upstairs window, and a narrow strip of gold fell across the snow.</textarea>
+          <p class="hint">Shortcut: <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (or <kbd>⌘</kbd>+<kbd>Enter</kbd>) to speak, <kbd>Esc</kbd> to stop.</p>
+        </div>
+
+        <div class="controls-grid">
+          <div class="field">
+            <label for="voice-select">Voice</label>
+            <select id="voice-select" name="voice">
+              <option value="cedar">Cedar (en-US)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <div class="field-header">
+              <label for="speed-range">Speed</label>
+              <output id="speed-value" for="speed-range">1.00× (~205 WPM)</output>
+            </div>
+            <input
+              id="speed-range"
+              type="range"
+              min="0.5"
+              max="6.0"
+              step="0.05"
+              value="1.0"
+            >
+            <div class="speed-ticks" role="group" aria-label="Quick speed presets">
+              <button type="button" class="tick" data-rate="1.0">1.0×</button>
+              <button type="button" class="tick" data-rate="1.5">1.5×</button>
+              <button type="button" class="tick" data-rate="2.0">2.0×</button>
+              <button type="button" class="tick" data-rate="3.0">3.0×</button>
+              <button type="button" class="tick" data-rate="4.0">4.0×</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-header">
+              <label for="pitch-range">Pitch</label>
+              <output id="pitch-value" for="pitch-range">1.00×</output>
+            </div>
+            <input
+              id="pitch-range"
+              type="range"
+              min="0.5"
+              max="2.0"
+              step="0.05"
+              value="1.0"
+            >
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="speak-btn" class="btn primary" disabled>
+            Speak
+          </button>
+          <button type="button" id="stop-btn" class="btn secondary" disabled>
+            Stop
+          </button>
+          <button type="button" id="download-btn" class="btn ghost" disabled>
+            Download WAV
+          </button>
+        </div>
+
+        <dl class="metrics" id="metrics" aria-label="Synthesis metrics" hidden>
+          <div>
+            <dt>First audio</dt>
+            <dd id="m-ttfa">—</dd>
+          </div>
+          <div>
+            <dt>Audio length</dt>
+            <dd id="m-dur">—</dd>
+          </div>
+          <div>
+            <dt>Synth time</dt>
+            <dd id="m-synth">—</dd>
+          </div>
+          <div>
+            <dt>Throughput</dt>
+            <dd id="m-rtf">—</dd>
+          </div>
+        </dl>
+      </form>
+    </main>
+
+    <footer class="footer">
+      <p>
+        Powered by <a href="https://github.com/n0ot/orator">Orator (MIT License)</a> &middot;
+        Built with pure Zig (<code>wasm32-freestanding + simd128</code>), zero external imports, zero server calls.
+      </p>
+    </footer>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

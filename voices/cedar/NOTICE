@@ -1,0 +1,11 @@
+Cedar 1.0 (am_cedar) — Orator Contributors, 2026
+Derived from hexgrad/Kokoro-82M v1.0, Apache License 2.0
+https://huggingface.co/hexgrad/Kokoro-82M/tree/f3ff3571791e39611d31c381e3a41a3af07b4987
+
+Modifications by Orator Contributors
+The am_cedar.pt tensor contains a newly optimized acoustic style and a
+length-dependent prosody profile adapted from the Solo48 teacher.
+Sources include am_michael, am_fenrir, am_echo, am_puck, am_onyx, am_liam
+and am_eric. Normalized af_heart predictions informed the teacher's delivery.
+This independent community voice is distributed under Apache-2.0.
+The base model and original voice files are available separately.

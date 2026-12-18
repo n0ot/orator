@@ -1,0 +1,19 @@
+.{
+    .name = .orator,
+    .version = "1.0.0",
+    .fingerprint = 0x477e9811e4b23cc7,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include/orator.h",
+        "examples/c_embed.c",
+        "voices/cedar",
+        "licenses",
+        "LICENSE",
+        "README.md",
+        "THIRD_PARTY_NOTICES.md",
+    },
+}

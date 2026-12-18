@@ -1,0 +1,11 @@
+zig-out/
+.zig-cache/
+.venv/
+__pycache__/
+*.pyc
+data/
+*.wav
+*.mp3
+!/voices/cedar/preview.wav
+/voices/cedar/cedar.wav
+.DS_Store
