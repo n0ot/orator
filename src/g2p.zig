@@ -1207,6 +1207,33 @@ fn pastTime(modifier: []const u8, unit: []const u8) bool {
     return std.ascii.eqlIgnoreCase(unit, "yesterday") or (std.ascii.eqlIgnoreCase(modifier, "last") and timeUnit(unit));
 }
 
+fn isPastYearOrDecade(tok: []const u8) bool {
+    const base = if (tok.len == 5 and tok[4] == 's') tok[0..4] else tok;
+    if (base.len != 4) return false;
+    const yr = std.fmt.parseInt(u16, base, 10) catch return false;
+    return yr >= 1000 and yr <= 2019;
+}
+
+fn hasPastClauseAnchor(before: []const u8) bool {
+    var s = before.len;
+    while (s > 0 and std.mem.indexOfScalar(u8, ".!?;\r\n", before[s - 1]) == null) s -= 1;
+    const sentence = before[s..];
+    const comma = std.mem.lastIndexOfScalar(u8, sentence, ',') orelse return false;
+    const clause = sentence[0..comma];
+    var toks = std.mem.tokenizeAny(u8, clause, " \t,");
+    const first = toks.next() orelse return false;
+    if (std.ascii.eqlIgnoreCase(first, "yesterday")) return true;
+    var prev_tok = first;
+    const has_past_prep = wordAmong(first, &.{ "in", "during", "before", "until" });
+    while (toks.next()) |tok| {
+        if (pastTime(prev_tok, tok)) return true;
+        if (std.ascii.eqlIgnoreCase(tok, "ago")) return true;
+        if (has_past_prep and isPastYearOrDecade(tok)) return true;
+        prev_tok = tok;
+    }
+    return false;
+}
+
 fn commandOpening(before: []const u8) bool {
     var start = before.len;
     while (start > 0 and std.mem.indexOfScalar(u8, ".!?;\r\n", before[start - 1]) == null)
@@ -1278,6 +1305,11 @@ fn readInContext(word: []const u8, before: []const u8, after: []const u8) ?[]con
         wordAmong(followingWord(after), &.{ "a", "an", "the", "his", "her", "this", "that" })) return past;
     if (subject and (lead.len == 0 or std.mem.indexOfScalar(u8, ".!?\r\n\"", lead[lead.len - 1]) != null) and
         wordAmong(previous, &.{ "he", "she", "it" })) return past;
+    if (!wordAmong(previous, &.{
+        "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "his", "her",
+        "their", "its", "of", "for", "in", "on", "at", "with", "by", "from", "into", "about",
+        "as", "and", "or", "but",
+    }) and hasPastClauseAnchor(before)) return past;
     return homograph.predict(word, before, after, null) orelse present;
 }
 
@@ -1455,6 +1487,13 @@ fn appendWordPhonemes(
         .{ "beloved", "B IH0 L AH1 V IH0 D" },
         .{ "psalm", "S AA1 M" },
         .{ "psalms", "S AA1 M Z" },
+        .{ "thirties", "TH ER1 D IY0 Z" },
+        .{ "forty", "F AO1 R D IY0" },
+        .{ "forties", "F AO1 R D IY0 Z" },
+        .{ "eighty", "EY1 D IY0" },
+        .{ "eighties", "EY1 D IY0 Z" },
+        .{ "ninety", "N AY1 N D IY0" },
+        .{ "nineties", "N AY1 N D IY0 Z" },
         .{ "unary", "Y UW1 N EH2 R IY0" },
         .{ "operand", "AA1 P ER0 AE2 N D" },
         .{ "operands", "AA1 P ER0 AE2 N D Z" },
@@ -3426,6 +3465,10 @@ test "read distinguishes status, adverbs, passive and inverted commands" {
     }
     try std.testing.expectEqualStrings("R IY1 D", readInContext("read", "Would Alex ", " us a story?").?);
     try std.testing.expectEqualStrings("R IY1 D", readInContext("read", "That was an easy ", " last week.").?);
+    try std.testing.expectEqualStrings("R EH1 D", readInContext("read", "In the 1990s, people ", " Deuteronomy.").?);
+    try std.testing.expectEqualStrings("R EH1 D", readInContext("read", "Yesterday, Alex ", " the report.").?);
+    try std.testing.expectEqualStrings("R IY1 D", readInContext("read", "In 1995, the ", " latency dropped.").?);
+    try std.testing.expectEqualStrings("R IY1 D", readInContext("read", "People ", " books.").?);
     try std.testing.expectEqual(homograph.Role.verb, homographRole("close", "Close", "", " button").?);
     try std.testing.expect(homographRole("close", "Close", "", "-up image") == null);
     try std.testing.expect(homographRole("close", "close", ", ", " by the edge") == null);
