@@ -201,6 +201,9 @@ pub fn structuralAbbrev(word: []const u8, after_dot: []const u8) ?[]const u8 {
         }
     }
     if (!followed_by_num) return null;
+    // Plain English words ("no", "can", "art", "par", "fig") require capitalization
+    // so ordinary lowercase sentence endings ("She said no. 5 minutes later") never expand.
+    if (!std.ascii.isUpper(word[0]) and among(word, "no can art par fig")) return null;
     const pairs = .{
         .{ "q", "question" },      .{ "qq", "questions" },   .{ "art", "article" },
         .{ "obj", "objection" },   .{ "suppl", "supplement" }, .{ "can", "canon" },
@@ -377,10 +380,12 @@ test "American and ISO dates reject impossible dates and preserve the next token
     try std.testing.expectEqualStrings("objection", structuralAbbrev("Obj", " 1").?);
     try std.testing.expectEqualStrings("volume", structuralAbbrev("Vol", " II").?);
     try std.testing.expectEqualStrings("question", structuralAbbrev("Q", " I, Art. 2").?);
-    // Plain sentence endings before "I", "It", or "Very" must not trigger structuralAbbrev.
+    // Plain sentence endings before "I", "It", "Very", or digits must not trigger structuralAbbrev.
     try expect(structuralAbbrev("no", " I agreed.") == null);
+    try expect(structuralAbbrev("no", " 5 minutes later.") == null);
     try expect(structuralAbbrev("can", " I will help.") == null);
     try expect(structuralAbbrev("art", " It inspires me.") == null);
+    try expect(structuralAbbrev("art", " 200 years ago.") == null);
     try expect(structuralAbbrev("no", " Very few abstained.") == null);
 }
 

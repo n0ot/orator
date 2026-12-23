@@ -655,7 +655,14 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 if (!has_s and !has_pos_s) break :blk 0;
                 const tail_len: usize = if (has_pos_s) 2 else 1;
                 if (dlen == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) break :blk tail_len;
-                if (dlen == 2 and text[i - 1] == '0' and text[start] >= '2' and text[start] <= '9') break :blk tail_len;
+                if (dlen == 2 and text[i - 1] == '0' and text[start] >= '2' and text[start] <= '9') {
+                    // Require a decade/age cue or leading apostrophe ('70s) so durations like "timeout 30s" stay untouched.
+                    const led_apos = start > 0 and text[start - 1] == '\'';
+                    var pref_d = text[0..start];
+                    const prev_d = takePrecedingWord(&pref_d);
+                    if (led_apos or wordAmong(prev_d, &.{ "the", "early", "mid", "late", "my", "your", "his", "her", "their", "our", "roaring", "swinging" }))
+                        break :blk tail_len;
+                }
                 if (has_pos_s or (has_s and start >= 2 and text[start - 1] == '-' and std.ascii.isAlphabetic(text[start - 2]))) break :blk tail_len;
                 break :blk 0;
             };
@@ -2761,19 +2768,12 @@ fn parseRomanInContext(raw: []const u8, prev_word: []const u8, before: []const u
             return .{ .value = val, .regnal = false };
     }
     if (hyphen_roman_after) return .{ .value = val, .regnal = false };
-    // Multi-letter Roman numerals II..XXX are unambiguous except medical "IV" and bare "XX"/"XXX".
+    // Bare multi-letter Roman numerals without regnal/structural/hyphenated context:
+    // conservatively exclude tokens that collide with common acronyms/terms (IV, VI, IX, XI, XV, XX, XXX).
     if (raw.len >= 2) {
         if (after.len > 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_')) return null;
         if (before.len > 0 and (std.ascii.isAlphanumeric(before[before.len - 1]) or before[before.len - 1] == '_')) return null;
-        if (std.mem.eql(u8, raw, "XX") or std.mem.eql(u8, raw, "XXX")) return null;
-        if (std.mem.eql(u8, raw, "IV")) {
-            const next_w = followingWord(after);
-            if (std.ascii.eqlIgnoreCase(imm_prev, "an") or wordAmong(next_w, &.{
-                "drip", "fluid", "fluids", "line", "lines", "bag", "bags", "pole", "tube", "tubes",
-                "therapy", "infusion", "injection", "catheter", "needle", "antibiotic", "antibiotics",
-                "medication", "solution", "access", "port", "site", "push", "bolus",
-            })) return null;
-        }
+        if (wordAmong(raw, &.{ "IV", "VI", "IX", "XI", "XV", "XX", "XXX" })) return null;
         return .{ .value = val, .regnal = false };
     }
     return null;
@@ -2901,24 +2901,37 @@ fn jobInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]
             return null;
         return pron;
     }
-    // Sentence-initial "Job": biblical person/book when followed by narrative/biographical verbs or comma.
-    if (after.len > 0 and (after[0] == ',' or after[0] == '.')) return pron;
-    if (wordAmong(next, &.{ "was", "is", "has", "did" })) {
+    // Sentence-initial "Job": conservatively require clear biblical/biographical continuations
+    // so terminal/CI messages ("Job is slow", "Job was fast", "Job has 3 steps") stay plain "job".
+    if (std.ascii.eqlIgnoreCase(next, "was")) {
         const next2 = secondFollowingWord(after);
         if (wordAmong(next2, &.{
-            "running", "canceled", "cancelled", "exited", "failed", "passed", "succeeded", "queued",
-            "pending", "started", "finished", "completed", "stopped", "aborted", "killed", "skipped",
-            "waiting", "scheduled", "done", "ready", "complete", "blocked", "stalled", "timed",
-            "retried", "retrying", "active", "paused", "resumed", "assigned", "created", "deleted",
-            "submitted", "triggered", "terminated", "suspended", "dispatched", "executing",
-            "posted", "filled", "open", "closed", "available", "listed", "advertised", "offered",
-        })) return null;
-        return pron;
+            "a", "an", "the", "blameless", "upright", "righteous", "perfect", "rich", "old",
+            "patient", "faithful", "tested", "stricken", "afflicted", "innocent", "born",
+            "from", "living", "sitting", "one", "not", "very", "still",
+        })) return pron;
+        return null;
+    }
+    if (std.ascii.eqlIgnoreCase(next, "is")) {
+        const next2 = secondFollowingWord(after);
+        if (wordAmong(next2, &.{
+            "a", "an", "the", "remembered", "known", "famous", "called", "described",
+            "portrayed", "shown", "seen", "presented", "tested", "one",
+        })) return pron;
+        return null;
+    }
+    if (std.ascii.eqlIgnoreCase(next, "had")) {
+        const next2 = secondFollowingWord(after);
+        if (wordAmong(next2, &.{
+            "seven", "three", "ten", "sons", "daughters", "children", "flocks", "herds",
+            "many", "great", "no", "been", "not", "spoken", "lost", "suffered",
+        })) return pron;
+        return null;
     }
     if (wordAmong(next, &.{
-        "had", "said", "answered", "replied", "spoke", "prayed", "cried", "cursed", "arose",
-        "rose", "fell", "lived", "died", "knew", "went", "made", "sent", "offered", "tore",
-        "heard", "saw", "stood", "sat", "and", "also", "then", "never",
+        "said", "answered", "replied", "spoke", "prayed", "cried", "cursed", "arose",
+        "rose", "fell", "lived", "died", "knew", "went", "offered", "tore",
+        "heard", "saw", "stood", "sat",
     })) return pron;
     return null;
 }
@@ -3426,8 +3439,11 @@ test "context-sensitive Job and Polish preserve plain-word readings" {
     try std.testing.expect(jobInContext("Job", "", " postings increased.") == null);
     // Terminal/CI job messages must stay plain "job", not biblical Job.
     try std.testing.expect(jobInContext("Job", "", " is running.") == null);
+    try std.testing.expect(jobInContext("Job", "", " is slow.") == null);
     try std.testing.expect(jobInContext("Job", "", " was canceled.") == null);
+    try std.testing.expect(jobInContext("Job", "", " was fast.") == null);
     try std.testing.expect(jobInContext("Job", "", " has exited.") == null);
+    try std.testing.expect(jobInContext("Job", "", " has 3 steps.") == null);
     try std.testing.expect(jobInContext("Job", "CI ", " 1") == null);
     try std.testing.expect(jobInContext("Job", "Active ", "") == null);
     try std.testing.expectEqualStrings("P OW1 L IH0 SH", polishInContext("Polish", "French, German, and ", ".").?);
@@ -3457,7 +3473,11 @@ test "Roman numerals distinguish regnal ordinals, structural cardinals, and pron
     try std.testing.expect(parseRomanInContext("I", "john", "Tell John ", " said hi.") == null);
     try std.testing.expect(parseRomanInContext("I", "part", "For my part, ", " agree.") == null);
     try std.testing.expect(parseRomanInContext("IV", "an", "an ", " drip") == null);
+    try std.testing.expect(parseRomanInContext("IV", "random", "random ", " bytes") == null);
+    try std.testing.expect(parseRomanInContext("VI", "in", "in ", " mode") == null);
     try std.testing.expect(parseRomanInContext("XX", "two", "two ", " chromosomes") == null);
+    try std.testing.expectEqual(@as(u32, 4), parseRomanInContext("IV", "chapter", "Chapter ", ".").?.value);
+    try std.testing.expectEqual(@as(u32, 6), parseRomanInContext("VI", "session", "Session ", ".").?.value);
     // Bare weekday/month expansion requires capitalized tokens.
     try std.testing.expectEqualStrings("saturday", bareMonthOrWeekday("Sat", "sat", "", ", 19 Dec 2026").?);
     try std.testing.expect(bareMonthOrWeekday("sat", "sat", "He ", ", 5 minutes later") == null);
