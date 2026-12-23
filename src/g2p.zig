@@ -7,6 +7,7 @@
 const std = @import("std");
 const reading = @import("reading.zig");
 const compound_data = @import("compound_data.zig");
+const biblical_names = @import("biblical_names.zig");
 const ovox = @import("ovox.zig");
 const homograph = @import("homograph.zig");
 const weak_words = @import("orator_options").klatt_weak_words;
@@ -404,6 +405,20 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
             continue;
         }
         if (c >= 0x80) {
+            if (voice.reading.currency) {
+                if (currencyStart(text, i)) |cur| {
+                    i += cur.symbol_len;
+                    if (text[i] == '-' or text[i] == '+') {
+                        try appendWordPhonemes(allocator, voice, &out, if (text[i] == '-') "minus" else "plus", words_in_phrase == 0, "");
+                        words_in_phrase += 1;
+                        i += 1;
+                    }
+                    i = try appendCurrencyAmount(allocator, voice, &out, text, i, words_in_phrase == 0, number.trailing, null, cur);
+                    words_in_phrase += 1;
+                    prev_word_len = 0;
+                    continue;
+                }
+            }
             if (keyGlyph(text[i..])) |glyph| {
                 var words = std.mem.tokenizeScalar(u8, glyph.name, ' ');
                 while (words.next()) |word| {
@@ -436,10 +451,19 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
             i += 1;
             continue;
         }
+        // ASCII hyphen between digits in year ranges (1922-1992) or verse/page
+        // ranges (20:1-17) is spoken as "to". Keep phone numbers and IDs intact.
+        if (c == '-' and i > 0 and i + 1 < text.len and std.ascii.isDigit(text[i - 1]) and std.ascii.isDigit(text[i + 1]) and isNumericRangeHyphen(text, i)) {
+            try appendWordPhonemes(allocator, voice, &out, "to", words_in_phrase == 0, "");
+            words_in_phrase += 1;
+            prev_word_len = 0;
+            i += 1;
+            continue;
+        }
         // A leading sign belongs to a numeric token. Hyphens inside words
         // and between numbers retain their existing separator behavior.
         if ((c == '-' or c == '+') and (numberBoundary(text, i) or isExponentSign(text, i)) and i + 1 < text.len and
-            (std.ascii.isDigit(text[i + 1]) or isDecimalPoint(text, i + 1) or dollarAmountStarts(text, i + 1)))
+            (std.ascii.isDigit(text[i + 1]) or isDecimalPoint(text, i + 1) or currencyStart(text, i + 1) != null))
         {
             try appendWordPhonemes(allocator, voice, &out, if (c == '-') "minus" else "plus", words_in_phrase == 0, "");
             words_in_phrase += 1;
@@ -456,8 +480,16 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 const start = i;
                 while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
                 try appendDigits(allocator, voice, &out, text[start..i], false);
+                if (try appendNumericUnit(allocator, voice, &out, text, i, false)) |unit_end| i = unit_end;
                 words_in_phrase += 1;
                 prev_word_len = 0;
+                continue;
+            }
+            if (c == '.' and i > 0 and i + 1 < text.len and std.ascii.isAlphanumeric(text[i - 1]) and std.ascii.isAlphabetic(text[i + 1])) {
+                try appendWordPhonemes(allocator, voice, &out, "dot", words_in_phrase == 0, "");
+                words_in_phrase += 1;
+                prev_word_len = 0;
+                i += 1;
                 continue;
             }
             const end = sentenceMarksEnd(text, i);
@@ -517,17 +549,19 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
             i += 1;
             continue;
         }
-        if (voice.reading.currency and dollarAmountStarts(text, i)) {
-            i += 1;
-            if (text[i] == '-' or text[i] == '+') {
-                try appendWordPhonemes(allocator, voice, &out, if (text[i] == '-') "minus" else "plus", words_in_phrase == 0, "");
+        if (voice.reading.currency) {
+            if (currencyStart(text, i)) |cur| {
+                i += cur.symbol_len;
+                if (text[i] == '-' or text[i] == '+') {
+                    try appendWordPhonemes(allocator, voice, &out, if (text[i] == '-') "minus" else "plus", words_in_phrase == 0, "");
+                    words_in_phrase += 1;
+                    i += 1;
+                }
+                i = try appendCurrencyAmount(allocator, voice, &out, text, i, words_in_phrase == 0, number.trailing, null, cur);
                 words_in_phrase += 1;
-                i += 1;
+                prev_word_len = 0;
+                continue;
             }
-            i = try appendDollarAmount(allocator, voice, &out, text, i, words_in_phrase == 0, number.trailing, null);
-            words_in_phrase += 1;
-            prev_word_len = 0;
-            continue;
         }
         // Common symbols
         if (c == '%' or c == '&' or c == '@' or c == '$' or c == '/' or c == '+') {
@@ -535,7 +569,7 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 '%' => "percent",
                 '&' => "and",
                 '@' => "at",
-                '$' => if (voice.reading.currency) "dollars" else "dollar",
+                '$' => "dollar",
                 '/' => "slash",
                 '+' => "plus",
                 else => "",
@@ -611,10 +645,33 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
             }
             const end = numberIntegerEnd(text, start, i, number);
             const ordinal = pref.ordinals and hasOrdinalSuffix(text, start, end);
+            const num_start_phone = out.items.len;
+            const singular_one = std.mem.eql(u8, text[start..end], "1");
+            const decade_tail: usize = blk: {
+                if (ordinal or pref.digits or end != i) break :blk 0;
+                const dlen = i - start;
+                const has_s = i < text.len and text[i] == 's' and (i + 1 == text.len or !std.ascii.isAlphanumeric(text[i + 1]));
+                const has_pos_s = i + 1 < text.len and text[i] == '\'' and text[i + 1] == 's' and (i + 2 == text.len or !std.ascii.isAlphanumeric(text[i + 2]));
+                if (!has_s and !has_pos_s) break :blk 0;
+                const tail_len: usize = if (has_pos_s) 2 else 1;
+                if (dlen == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) break :blk tail_len;
+                if (dlen == 2 and text[i - 1] == '0' and text[start] >= '2' and text[start] <= '9') break :blk tail_len;
+                if (has_pos_s or (has_s and start > 0 and text[start - 1] == '-')) break :blk tail_len;
+                break :blk 0;
+            };
             if (!ordinal and pref.digits) {
                 try appendGroupedDigits(allocator, voice, &out, text[start..end], words_in_phrase == 0);
                 i = end;
-            } else if (!ordinal and pref.years and boundary and i == end and i - start <= 4 and (i == text.len or !std.ascii.isAlphanumeric(text[i])) and reading.yearContext(text[0..start], text[i..])) {
+            } else if (decade_tail > 0) {
+                if (i - start == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) {
+                    try appendYear(allocator, voice, &out, try std.fmt.parseInt(u16, text[start..i], 10), words_in_phrase == 0);
+                } else {
+                    try appendNumberPhonemes(allocator, voice, &out, text[start..i], words_in_phrase == 0);
+                }
+                if (out.items.len > num_start_phone)
+                    try appendInflectedEnding(allocator, voice, &out, num_start_phone, "s", "Z", false);
+                i += decade_tail;
+            } else if (!ordinal and pref.years and (boundary or (start > 0 and text[start - 1] == '-')) and i == end and i - start <= 4 and (i == text.len or !std.ascii.isAlphanumeric(text[i])) and reading.yearContext(text[0..start], text[i..])) {
                 try appendYear(allocator, voice, &out, try std.fmt.parseInt(u16, text[start..i], 10), words_in_phrase == 0);
             } else if (end > i or ordinal) {
                 try appendInteger(allocator, voice, &out, text[start..end], words_in_phrase == 0, ordinal);
@@ -622,12 +679,22 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
             } else {
                 try appendNumberPhonemes(allocator, voice, &out, text[start..i], words_in_phrase == 0);
             }
+            if (!ordinal and decade_tail == 0 and !(i < text.len and isDecimalPoint(text, i))) {
+                if (try appendNumericUnit(allocator, voice, &out, text, i, singular_one)) |unit_end| i = unit_end;
+            }
             words_in_phrase += 1;
             prev_word_len = 0;
             continue;
         }
         // Alphabetic words (with camelCase splitting and apostrophe support)
         if (std.ascii.isAlphabetic(c)) {
+            // Dotted initialisms (A.I., U.S., U.K.'s, e.g., i.e., p.m., a.m.)
+            if (try appendDottedInitialism(allocator, voice, &out, text, i, words_in_phrase == 0)) |dot_end| {
+                i = dot_end;
+                words_in_phrase += 1;
+                prev_word_len = 0;
+                continue;
+            }
             const start = i;
             i += 1;
             while (i < text.len and (std.ascii.isAlphabetic(text[i]) or text[i] == '\'')) {
@@ -650,19 +717,68 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 prev_word_len = 0;
                 continue;
             }
-            const month_title = if (voice.reading.dates and reading.monthId(typed_word) != null) titleAtPeriod(text, i) else null;
-            const title = month_title orelse if (voice.reading.abbreviations) reading.abbreviation(text, i) else null;
-            if (title != null and i + 1 < text.len and !std.mem.eql(u8, title.?, "street") and !std.mem.eql(u8, title.?, "drive")) i += 1;
+            // Roman numerals (Vatican II, John Paul II, Leo XIII, Part I-II, Session VI)
+            if (parseRomanInContext(raw_word, prev_word_buf[0..prev_word_len], text[0..start], text[i..])) |roman| {
+                if (roman.regnal) {
+                    try appendWordPhonemes(allocator, voice, &out, "the", words_in_phrase == 0, "");
+                    try appendUnder1000(allocator, voice, &out, roman.value, false, true);
+                } else {
+                    try appendUnder1000(allocator, voice, &out, roman.value, words_in_phrase == 0, false);
+                }
+                words_in_phrase += 1;
+                prev_word_len = 0;
+                continue;
+            }
+            // Prefix "re-" / "reMarkable" is R IY1, not the musical note "re" (R EY1).
+            if (std.mem.eql(u8, typed_word, "re") and i < text.len and
+                ((text[i] == '-' and i + 1 < text.len and std.ascii.isAlphabetic(text[i + 1])) or std.ascii.isUpper(text[i])))
+            {
+                try appendPronString(allocator, voice, &out, "R IY1", words_in_phrase == 0);
+                words_in_phrase += 1;
+                prev_word_len = 0;
+                continue;
+            }
+            // Two-letter filename/domain extensions after dot (.sh, .ai, .io, .rs, .py, .js, .ts, .db, .gz)
+            if (start > 0 and text[start - 1] == '.' and typed_word.len == 2 and
+                (i == text.len or !std.ascii.isAlphanumeric(text[i])) and
+                wordAmong(typed_word, &.{ "sh", "ai", "io", "rs", "py", "js", "ts", "db", "gz", "go", "rb", "pl", "md", "so", "xz" }))
+            {
+                for (typed_word, 0..) |ch, k| {
+                    if (letterPronunciation(ch)) |pron|
+                        try appendPronString(allocator, voice, &out, pron, words_in_phrase == 0 and k == 0);
+                }
+                words_in_phrase += 1;
+                prev_word_len = 0;
+                continue;
+            }
+            const bible_book = if (voice.reading.abbreviations and reading.startsWithChapterVerse(text[i..]))
+                reading.bibleBook(typed_word)
+            else
+                null;
+            if (bible_book != null and i < text.len and text[i] == '.') i += 1;
+            const struct_abbrev = if (bible_book == null and voice.reading.abbreviations and i < text.len and text[i] == '.')
+                reading.structuralAbbrev(typed_word, text[i + 1 ..])
+            else
+                null;
+            if (struct_abbrev != null) i += 1;
+            const bare_month = if (bible_book == null and struct_abbrev == null and voice.reading.dates)
+                bareMonthOrWeekday(typed_word, text[0..start], text[i..])
+            else
+                null;
+            const month_title = if (bible_book == null and struct_abbrev == null and bare_month == null and voice.reading.dates and reading.monthId(typed_word) != null) titleAtPeriod(text, i) else null;
+            const title = bible_book orelse struct_abbrev orelse bare_month orelse month_title orelse if (voice.reading.abbreviations) reading.abbreviation(text, i) else null;
+            if (bible_book == null and struct_abbrev == null and bare_month == null and title != null and i + 1 < text.len and !std.mem.eql(u8, title.?, "street") and !std.mem.eql(u8, title.?, "drive")) i += 1;
             const w_lower = title orelse keyAlias(typed_word) orelse typed_word;
             const initialism_stem: ?[]const u8 = blk: {
-                if (raw_word.len > 6 or title != null) break :blk null;
+                if (raw_word.len > 7 or title != null) break :blk null;
                 if (raw_word.len < 3 or raw_word[raw_word.len - 1] != 's') break :blk null;
-                const stem = possessiveStem(typed_word) orelse break :blk null;
-                if (stem.len < 2 or stem.len > 4) break :blk null;
+                const stem = possessiveStem(typed_word) orelse typed_word[0 .. typed_word.len - 1];
+                if (stem.len < 2 or stem.len > 5) break :blk null;
                 for (raw_word[0..stem.len]) |ch| {
                     if (!std.ascii.isUpper(ch)) break :blk null;
                 }
-                if (lookupVoiceDict(voice, typed_word) != null) break :blk null;
+                if (lookupVoiceDict(voice, typed_word) != null and !isAlwaysInitialism(raw_word[0..stem.len], text[i..])) break :blk null;
+                if (isPronounceableAcronym(raw_word[0..stem.len])) break :blk null;
                 break :blk stem;
             };
             const spelled = initialism_stem orelse w_lower;
@@ -671,7 +787,7 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
 
             // Some initialisms also have lowercase dictionary pronunciations.
             if (consonant_initialism or (w_lower.len == len and (all_upper or initialism_stem != null) and
-                (isLabelInitialism(raw_word[0..spelled.len], text[0..start], text[i..]) or lookupVoiceDict(voice, spelled) == null)))
+                (isAlwaysInitialism(raw_word[0..spelled.len], text[i..]) or isLabelInitialism(raw_word[0..spelled.len], text[0..start], text[i..]) or lookupVoiceDict(voice, spelled) == null)))
             {
                 var letter_start = out.items.len;
                 for (spelled, 0..) |ch, k| {
@@ -686,9 +802,12 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 const first_word_phone = out.items.len;
                 const previous = prev_word_buf[0..prev_word_len];
                 const in_identifier = start > 0 and (text[start - 1] == '_' or std.ascii.isAlphabetic(text[start - 1]));
+                const camel_a_pron: ?[]const u8 = if (in_identifier and std.mem.eql(u8, raw_word, "A")) "EY1" else if (raw_word.len == 1 and (raw_word[0] == 'a' or raw_word[0] == 'A') and i < text.len and text[i] == '.' and (i + 1 == text.len or std.ascii.isWhitespace(text[i + 1]))) "EY1" else null;
                 const read_pron = if (in_identifier) null else readInContext(w_lower, text[0..start], text[i..]);
                 const update_pron = if (in_identifier) null else updateAfterNounCue(w_lower, text[0..start]);
-                const local_pron = namedLetter(raw_word, text[0..start], text[i..]) orelse read_pron orelse update_pron orelse
+                const job_pron = if (in_identifier) null else jobInContext(raw_word, text[0..start], text[i..]);
+                const polish_pron = if (in_identifier) null else polishInContext(raw_word, text[0..start], text[i..]);
+                const local_pron = camel_a_pron orelse namedLetter(raw_word, text[0..start], text[i..]) orelse job_pron orelse polish_pron orelse read_pron orelse update_pron orelse
                     finalAuxiliary(w_lower, previous, text[i..]);
                 const joins_identifier = i < text.len and (text[i] == '_' or std.ascii.isAlphanumeric(text[i]));
                 const pronounced = local_pron orelse if (!in_identifier and !joins_identifier and w_lower.len == len) blk: {
@@ -700,6 +819,15 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 } else null;
                 if (pronounced) |pron| {
                     try appendPronString(allocator, voice, &out, pron, words_in_phrase == 0);
+                } else if (!in_identifier and !joins_identifier and w_lower.len == len and !all_upper and homograph.predictInflected(w_lower, text[0..start], text[i..]) != null) {
+                    const infl = homograph.predictInflected(w_lower, text[0..start], text[i..]).?;
+                    try appendPronString(allocator, voice, &out, infl.stem, words_in_phrase == 0);
+                    if (out.items.len > first_word_phone)
+                        try appendInflectedEnding(allocator, voice, &out, first_word_phone, infl.suffix, "Z", false);
+                } else if (bible_book != null and biblical_names.lookup(w_lower) != null and try appendBiblicalEncoded(allocator, voice, &out, biblical_names.lookup(w_lower).?, words_in_phrase == 0)) {
+                    // Expanded Bible book abbreviation resolved via biblical_names.bin (e.g. Sir -> Sirach)
+                } else if (!in_identifier and !joins_identifier and w_lower.len == len and try appendBiblicalProper(allocator, voice, &out, raw_word, w_lower, words_in_phrase == 0)) {
+                    // Resolved from capitalized biblical/classical proper-name table
                 } else {
                     try appendWordPhonemes(allocator, voice, &out, w_lower, words_in_phrase == 0, prev_word_buf[0..prev_word_len]);
                 }
@@ -1174,6 +1302,8 @@ fn homographRole(word: []const u8, raw_word: []const u8, before: []const u8, aft
     const boundary = left.len == 0 or std.mem.indexOfScalar(u8, ".!?;:,\r\n", left[left.len - 1]) != null;
     if (!boundary and !label and !wordAmong(previous, &.{ "please", "then" })) return null;
     if (close and next.len == 0 and !std.mem.startsWith(u8, after, "-")) return .verb;
+    if (std.mem.startsWith(u8, after, "-")) return null;
+    if (close and wordAmong(next, &.{ "to", "by", "together", "enough", "behind", "near", "friends", "relatives", "family", "call", "range", "quarters", "proximity", "contact", "attention", "look", "race", "match", "finish" })) return null;
     if (wordAmong(next, &.{ "button", "command" })) return .verb;
     if (std.mem.eql(u8, word, "use") and boundary and next.len > 0 and !wordAmong(next, &.{ "of", "is", "was", "by", "for" })) return .verb;
     return if (homograph.commandObject(after)) .verb else null;
@@ -1299,6 +1429,32 @@ fn appendWordPhonemes(
         try appendPronString(allocator, voice, out, "AO1 F S", false);
         return;
     }
+    const dict_fixes = .{
+        .{ "meta", "M EH1 T AH0" },
+        .{ "faux", "F OW1" },
+        .{ "liveable", "L IH1 V AH0 B AH0 L" },
+        .{ "beloved", "B IH0 L AH1 V IH0 D" },
+        .{ "psalm", "S AA1 M" },
+        .{ "psalms", "S AA1 M Z" },
+        .{ "unary", "Y UW1 N EH2 R IY0" },
+        .{ "operand", "AA1 P ER0 AE2 N D" },
+        .{ "operands", "AA1 P ER0 AE2 N D Z" },
+        .{ "catechesis", "K AE2 T AH0 K IY1 S IH0 S" },
+        .{ "beatitude", "B IY0 AE1 T AH0 T UW2 D" },
+        .{ "beatitudes", "B IY0 AE1 T AH0 T UW2 D Z" },
+        .{ "ecclesial", "IH0 K L IY1 Z IY0 AH0 L" },
+        .{ "filioque", "F IH2 L IY0 OW1 K W EY0" },
+        .{ "metanoia", "M EH2 T AH0 N OY1 AH0" },
+        .{ "kerygma", "K EH0 R IH1 G M AH0" },
+        .{ "parousia", "P EH2 R UW0 S IY1 AH0" },
+        .{ "theotokos", "TH IY2 AH0 T AA1 K AA0 S" },
+    };
+    inline for (dict_fixes) |fix| {
+        if (std.mem.eql(u8, word_lower, fix[0])) {
+            try appendPronString(allocator, voice, out, fix[1], is_phrase_start);
+            return;
+        }
+    }
 
     // Layer 2b: Exact dictionary lookup
     if (lookupVoiceDict(voice, word_lower)) |pron| {
@@ -1358,11 +1514,16 @@ fn appendWordPhonemes(
             null;
         if (prefix_pron) |prefix| {
             const stored = lookupVoiceDict(voice, base);
-            if (stored != null or inflected) {
+            const attested_verb = productive and hasProductiveVerbBase(voice, base);
+            if (stored != null or inflected or (attested_verb and options.learned_spelling)) {
                 try appendPronString(allocator, voice, out, prefix, is_phrase_start);
                 if (stored) |pron| {
                     try appendDictionaryPron(allocator, voice, out, pron, false);
-                } else if (!try appendKnownInflection(allocator, voice, out, base, false)) {
+                } else if (inflected and try appendKnownInflection(allocator, voice, out, base, false)) {
+                    // Resolved via known inflection
+                } else if (attested_verb and options.learned_spelling and try appendSpelling(allocator, voice, out, base, false)) {
+                    // Resolved via spelling model on attested verb base
+                } else {
                     out.shrinkRetainingCapacity(start_before);
                 }
                 if (out.items.len > start_before) {
@@ -1377,6 +1538,8 @@ fn appendWordPhonemes(
             }
         }
     }
+
+    if (try appendTransparentPrefix(allocator, voice, out, trimmed, is_phrase_start)) return;
 
     if (try appendCompound(allocator, voice, out, trimmed, is_phrase_start)) return;
 
@@ -1659,6 +1822,37 @@ pub fn appendSpelling(allocator: std.mem.Allocator, voice: *const ovox.Voice, ou
     }
     const stressed = primary orelse return false;
     out.items[stressed].stress = 1;
+    // Productive biblical/classical -iah suffix (e.g. Hezekiah, Azariah, Zechariah,
+    // Uriah, Amaziah): rewrite final IY AH to AY1 AH and repair bare initial Y R -> Y UH0 R.
+    if (word.len >= 5 and std.mem.endsWith(u8, word, "iah") and word[word.len - 4] != 'i') {
+        const n = out.items.len - start;
+        if (n >= 3 and
+            std.mem.eql(u8, voice.phonemeName(out.items[out.items.len - 2].phoneme_id), "IY") and
+            std.mem.eql(u8, voice.phonemeName(out.items[out.items.len - 1].phoneme_id), "AH"))
+        {
+            if (voice.findPhonemeId("AY")) |ay_id| {
+                for (out.items[start .. out.items.len - 2]) |*ph| {
+                    if (ph.stress == 1) ph.stress = 2;
+                }
+                out.items[out.items.len - 2].phoneme_id = ay_id;
+                out.items[out.items.len - 2].stress = 1;
+                out.items[out.items.len - 1].stress = 0;
+            }
+        }
+        if (word[0] == 'u' and word[1] == 'r' and out.items.len - start >= 2 and
+            std.mem.eql(u8, voice.phonemeName(out.items[start].phoneme_id), "Y") and
+            std.mem.eql(u8, voice.phonemeName(out.items[start + 1].phoneme_id), "R"))
+        {
+            if (voice.findPhonemeId("UH")) |uh_id| {
+                try out.insert(allocator, start + 1, .{
+                    .phoneme_id = uh_id,
+                    .stress = 0,
+                    .pos_in_word = 2,
+                    .pos_in_phrase = if (is_phrase_start) 0 else 1,
+                });
+            }
+        }
+    }
     if (out.items.len == start + 1) out.items[start].pos_in_word = 0 else markJoinedWord(out.items[start..]);
     success = true;
     return true;
@@ -2072,18 +2266,82 @@ fn appendInteger(
     }
 }
 
+const CurrencySpec = struct {
+    symbol_len: usize,
+    singular: []const u8,
+    plural: []const u8,
+    minor_singular: ?[]const u8,
+    minor_plural: ?[]const u8,
+};
+
+fn currencyStart(text: []const u8, pos: usize) ?CurrencySpec {
+    const spec: CurrencySpec = if (text[pos] == '$')
+        .{ .symbol_len = 1, .singular = "dollar", .plural = "dollars", .minor_singular = "cent", .minor_plural = "cents" }
+    else if (std.mem.startsWith(u8, text[pos..], "€"))
+        .{ .symbol_len = "€".len, .singular = "euro", .plural = "euros", .minor_singular = "cent", .minor_plural = "cents" }
+    else if (std.mem.startsWith(u8, text[pos..], "£"))
+        .{ .symbol_len = "£".len, .singular = "pound", .plural = "pounds", .minor_singular = "penny", .minor_plural = "pence" }
+    else if (std.mem.startsWith(u8, text[pos..], "¥"))
+        .{ .symbol_len = "¥".len, .singular = "yen", .plural = "yen", .minor_singular = null, .minor_plural = null }
+    else
+        return null;
+    if (pos + spec.symbol_len >= text.len) return null;
+    const after_sym = pos + spec.symbol_len;
+    const first = after_sym + @as(usize, @intFromBool(text[after_sym] == '-' or text[after_sym] == '+'));
+    return if (first < text.len and (std.ascii.isDigit(text[first]) or isDecimalPoint(text, first))) spec else null;
+}
+
+const CurrencyScale = struct { word: []const u8, consumed: usize };
+
+fn currencyScaleMatch(text: []const u8) ?CurrencyScale {
+    if (text.len > 0) {
+        const ch = text[0];
+        if (text.len == 1 or !std.ascii.isAlphanumeric(text[1])) {
+            const compact: ?[]const u8 = switch (ch) {
+                'k', 'K' => "thousand",
+                'M' => "million",
+                'B' => "billion",
+                'T' => "trillion",
+                else => null,
+            };
+            if (compact) |word| return .{ .word = word, .consumed = 1 };
+        }
+    }
+    const next = followingWord(text);
+    for ([_][]const u8{ "thousand", "million", "billion", "trillion" }) |word| {
+        if (std.ascii.eqlIgnoreCase(next, word)) {
+            var skip: usize = 0;
+            while (skip < text.len and (text[skip] == ' ' or text[skip] == '\t')) skip += 1;
+            return .{ .word = word, .consumed = skip + word.len };
+        }
+    }
+    return null;
+}
+
 fn dollarAmountStarts(text: []const u8, pos: usize) bool {
-    if (text[pos] != '$' or pos + 1 >= text.len) return false;
-    const first = pos + 1 + @as(usize, @intFromBool(text[pos + 1] == '-' or text[pos + 1] == '+'));
-    return first < text.len and (std.ascii.isDigit(text[first]) or isDecimalPoint(text, first));
+    return text[pos] == '$' and currencyStart(text, pos) != null;
 }
 
 fn currencyScale(text: []const u8) ?[]const u8 {
-    const next = followingWord(text);
-    for ([_][]const u8{ "thousand", "million", "billion", "trillion" }) |word| {
-        if (std.ascii.eqlIgnoreCase(next, word)) return word;
+    return if (currencyScaleMatch(text)) |m| m.word else null;
+}
+
+fn appendCurrencyUnitsSpec(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    start: usize,
+    scale: ?CurrencyScale,
+    singular: bool,
+    cur: CurrencySpec,
+) !usize {
+    var end = start;
+    if (scale) |s| {
+        try appendWordPhonemes(allocator, voice, out, s.word, false, "");
+        end += s.consumed;
     }
-    return null;
+    try appendWordPhonemes(allocator, voice, out, if (singular) cur.singular else cur.plural, false, "");
+    return end;
 }
 
 fn appendCurrencyUnits(
@@ -2095,17 +2353,16 @@ fn appendCurrencyUnits(
     scale: ?[]const u8,
     singular: bool,
 ) !usize {
-    var end = start;
-    if (scale) |word| {
-        try appendWordPhonemes(allocator, voice, out, word, false, "");
-        while (end < text.len and (text[end] == ' ' or text[end] == '\t')) end += 1;
-        end += word.len;
-    }
-    try appendWordPhonemes(allocator, voice, out, if (singular) "dollar" else "dollars", false, "");
-    return end;
+    const usd = CurrencySpec{ .symbol_len = 1, .singular = "dollar", .plural = "dollars", .minor_singular = "cent", .minor_plural = "cents" };
+    return appendCurrencyUnitsSpec(allocator, voice, out, start, if (scale != null) currencyScaleMatch(text[start..]) else null, singular, usd);
 }
 
 fn appendDollarAmount(allocator: std.mem.Allocator, voice: *const ovox.Voice, out: *std.ArrayList(PhonemeTarget), text: []const u8, start: usize, phrase_start: bool, trailing: NumberPart, grouped_remainder: ?usize) !usize {
+    const usd = CurrencySpec{ .symbol_len = 1, .singular = "dollar", .plural = "dollars", .minor_singular = "cent", .minor_plural = "cents" };
+    return appendCurrencyAmount(allocator, voice, out, text, start, phrase_start, trailing, grouped_remainder, usd);
+}
+
+fn appendCurrencyAmount(allocator: std.mem.Allocator, voice: *const ovox.Voice, out: *std.ArrayList(PhonemeTarget), text: []const u8, start: usize, phrase_start: bool, trailing: NumberPart, grouped_remainder: ?usize, cur: CurrencySpec) !usize {
     var end = start;
     const grouped = grouped_remainder orelse blk: {
         while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
@@ -2118,29 +2375,30 @@ fn appendDollarAmount(allocator: std.mem.Allocator, voice: *const ovox.Voice, ou
     const digits = text[fractional..end];
 
     // Monetary scales and sub-cent prices retain all written decimal digits.
-    const scale = currencyScale(text[end..]);
-    const decimal = digits.len > 2 or (scale != null and digits.len > 0);
+    const scale = currencyScaleMatch(text[end..]);
+    const has_minor = cur.minor_singular != null;
+    const decimal = !has_minor or digits.len > 2 or (scale != null and digits.len > 0);
     const cents: u8 = if (decimal or digits.len == 0) 0 else (digits[0] - '0') * 10 + (if (digits.len == 2) digits[1] - '0' else 0);
-    const say_dollars = grouped_remainder != null or integer.len != 0 or cents == 0;
-    if (say_dollars) {
+    const say_major = grouped_remainder != null or integer.len != 0 or cents == 0;
+    if (say_major) {
         if (grouped_remainder != null) {
             try appendGroupedDigits(allocator, voice, out, text[start..grouped], phrase_start);
         } else {
             try appendInteger(allocator, voice, out, if (integer.len == 0) "0" else integer, phrase_start, false);
         }
         if (trailing == .currency_grouped and grouped == text.len) return grouped;
-        if (decimal) {
+        if (decimal and digits.len > 0) {
             try appendWordPhonemes(allocator, voice, out, "point", false, "");
             try appendDigits(allocator, voice, out, digits, false);
         }
         if (decimal and trailing == .currency and end == text.len) return end;
-        const singular = grouped_remainder == null and scale == null and std.mem.eql(u8, integer, "1") and !decimal;
-        end = try appendCurrencyUnits(allocator, voice, out, text, end, scale, singular);
+        const singular = grouped_remainder == null and scale == null and std.mem.eql(u8, integer, "1") and !(decimal and digits.len > 0);
+        end = try appendCurrencyUnitsSpec(allocator, voice, out, end, scale, singular, cur);
     }
     if (cents > 0) {
-        if (say_dollars) try appendWordPhonemes(allocator, voice, out, "and", false, "");
-        try appendUnder1000(allocator, voice, out, cents, !say_dollars and phrase_start, false);
-        try appendWordPhonemes(allocator, voice, out, if (cents == 1) "cent" else "cents", false, "");
+        if (say_major) try appendWordPhonemes(allocator, voice, out, "and", false, "");
+        try appendUnder1000(allocator, voice, out, cents, !say_major and phrase_start, false);
+        try appendWordPhonemes(allocator, voice, out, if (cents == 1) cur.minor_singular.? else cur.minor_plural.?, false, "");
     }
     return end;
 }
@@ -2217,6 +2475,505 @@ fn appendUnder1000(
     } else if (r > 0) {
         try appendWordPhonemes(allocator, voice, out, if (ordinal) units_ord[r] else digitWord(@intCast(r)), first, "");
     }
+}
+
+fn isNumericRangeHyphen(text: []const u8, hyphen: usize) bool {
+    var lstart = hyphen;
+    while (lstart > 0 and std.ascii.isDigit(text[lstart - 1])) lstart -= 1;
+    var rend = hyphen + 1;
+    while (rend < text.len and std.ascii.isDigit(text[rend])) rend += 1;
+    if (rend < text.len and (text[rend] == '-' or std.ascii.isAlphabetic(text[rend]))) return false;
+    if (lstart > 0 and text[lstart - 1] == '-') return false;
+    const left = text[lstart..hyphen];
+    const right = text[hyphen + 1 .. rend];
+    const lval = std.fmt.parseInt(u32, left, 10) catch return false;
+    const rval = std.fmt.parseInt(u32, right, 10) catch return false;
+    if (rval <= lval) return false;
+    // 4-digit year range (e.g. 1922-1992)
+    if (left.len == 4 and right.len == 4 and lval >= 1500 and rval <= 2199) return true;
+    // Chapter:verse range (e.g. Exodus 20:1-17, Mt 5:3-12)
+    if (lstart > 0 and text[lstart - 1] == ':' and left.len <= 3 and right.len <= 3) return true;
+    return false;
+}
+
+fn appendNumericUnit(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    text: []const u8,
+    pos: usize,
+    singular: bool,
+) !?usize {
+    if (pos >= text.len) return null;
+    // Attached single-letter multipliers & gram unit (2x, 3.5x, 1920x1080, 225g)
+    if (text[pos] == 'x') {
+        if (pos + 1 < text.len and std.ascii.isDigit(text[pos + 1])) {
+            // Avoid hex literals like 0x10
+            if (!(pos >= 1 and text[pos - 1] == '0' and (pos == 1 or !std.ascii.isDigit(text[pos - 2])))) {
+                try appendWordPhonemes(allocator, voice, out, "by", false, "");
+                return pos + 1;
+            }
+        } else if (pos + 1 == text.len or !std.ascii.isAlphanumeric(text[pos + 1])) {
+            try appendWordPhonemes(allocator, voice, out, "times", false, "");
+            return pos + 1;
+        }
+    }
+    if (text[pos] == 'g' and (pos + 1 == text.len or !std.ascii.isAlphanumeric(text[pos + 1]))) {
+        try appendWordPhonemes(allocator, voice, out, if (singular) "gram" else "grams", false, "");
+        return pos + 1;
+    }
+    var ustart = pos;
+    if (ustart < text.len and text[ustart] == ' ') ustart += 1;
+    if (ustart >= text.len) return null;
+    // Multi-letter unambiguous metric & computing units (exact case)
+    const UnitSpec = struct { sym: []const u8, sg: []const u8, pl: []const u8 };
+    const units = [_]UnitSpec{
+        .{ .sym = "Mbps", .sg = "megabit per second", .pl = "megabits per second" },
+        .{ .sym = "Gbps", .sg = "gigabit per second", .pl = "gigabits per second" },
+        .{ .sym = "kbps", .sg = "kilobit per second", .pl = "kilobits per second" },
+        .{ .sym = "KiB", .sg = "kibibyte", .pl = "kibibytes" },
+        .{ .sym = "MiB", .sg = "mebibyte", .pl = "mebibytes" },
+        .{ .sym = "GiB", .sg = "gibibyte", .pl = "gibibytes" },
+        .{ .sym = "TiB", .sg = "tebibyte", .pl = "tebibytes" },
+        .{ .sym = "kHz", .sg = "kilohertz", .pl = "kilohertz" },
+        .{ .sym = "MHz", .sg = "megahertz", .pl = "megahertz" },
+        .{ .sym = "GHz", .sg = "gigahertz", .pl = "gigahertz" },
+        .{ .sym = "fps", .sg = "frame per second", .pl = "frames per second" },
+        .{ .sym = "bps", .sg = "bit per second", .pl = "bits per second" },
+        .{ .sym = "KB", .sg = "kilobyte", .pl = "kilobytes" },
+        .{ .sym = "MB", .sg = "megabyte", .pl = "megabytes" },
+        .{ .sym = "GB", .sg = "gigabyte", .pl = "gigabytes" },
+        .{ .sym = "TB", .sg = "terabyte", .pl = "terabytes" },
+        .{ .sym = "PB", .sg = "petabyte", .pl = "petabytes" },
+        .{ .sym = "Hz", .sg = "hertz", .pl = "hertz" },
+        .{ .sym = "ms", .sg = "millisecond", .pl = "milliseconds" },
+        .{ .sym = "ns", .sg = "nanosecond", .pl = "nanoseconds" },
+        .{ .sym = "µs", .sg = "microsecond", .pl = "microseconds" },
+        .{ .sym = "mm", .sg = "millimeter", .pl = "millimeters" },
+        .{ .sym = "cm", .sg = "centimeter", .pl = "centimeters" },
+        .{ .sym = "km", .sg = "kilometer", .pl = "kilometers" },
+        .{ .sym = "mg", .sg = "milligram", .pl = "milligrams" },
+        .{ .sym = "kg", .sg = "kilogram", .pl = "kilograms" },
+        .{ .sym = "mL", .sg = "milliliter", .pl = "milliliters" },
+        .{ .sym = "ml", .sg = "milliliter", .pl = "milliliters" },
+        .{ .sym = "px", .sg = "pixel", .pl = "pixels" },
+        .{ .sym = "kW", .sg = "kilowatt", .pl = "kilowatts" },
+        .{ .sym = "MW", .sg = "megawatt", .pl = "megawatts" },
+        .{ .sym = "mW", .sg = "milliwatt", .pl = "milliwatts" },
+        .{ .sym = "mA", .sg = "milliamp", .pl = "milliamps" },
+        .{ .sym = "mV", .sg = "millivolt", .pl = "millivolts" },
+        .{ .sym = "dB", .sg = "decibel", .pl = "decibels" },
+    };
+    for (units) |u| {
+        if (std.mem.startsWith(u8, text[ustart..], u.sym)) {
+            const uend = ustart + u.sym.len;
+            if (uend == text.len or !std.ascii.isAlphanumeric(text[uend])) {
+                var words = std.mem.tokenizeScalar(u8, if (singular) u.sg else u.pl, ' ');
+                while (words.next()) |w| try appendWordPhonemes(allocator, voice, out, w, false, "");
+                return uend;
+            }
+        }
+    }
+    return null;
+}
+
+fn appendDottedInitialism(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    text: []const u8,
+    start: usize,
+    is_phrase_start: bool,
+) !?usize {
+    if (start > 0 and (std.ascii.isAlphanumeric(text[start - 1]) or text[start - 1] == '.')) return null;
+    if (start + 3 >= text.len) return null;
+    if (!std.ascii.isAlphabetic(text[start]) or text[start + 1] != '.' or
+        !std.ascii.isAlphabetic(text[start + 2]) or text[start + 3] != '.') return null;
+    var pos = start;
+    var count: usize = 0;
+    while (pos + 1 < text.len and std.ascii.isAlphabetic(text[pos]) and text[pos + 1] == '.') {
+        pos += 2;
+        count += 1;
+        if (count > 8) return null;
+    }
+    if (count < 2) return null;
+    // Check optional possessive 's or plural s right after the final period (e.g. U.K.'s)
+    var has_s = false;
+    var end = pos;
+    if (end + 1 < text.len and text[end] == '\'' and (text[end + 1] == 's' or text[end + 1] == 'S') and
+        (end + 2 == text.len or !std.ascii.isAlphanumeric(text[end + 2])))
+    {
+        has_s = true;
+        end += 2;
+    } else if (end < text.len and text[end] == 's' and (end + 1 == text.len or !std.ascii.isAlphanumeric(text[end + 1]))) {
+        has_s = true;
+        end += 1;
+    } else if (end < text.len and std.ascii.isAlphanumeric(text[end])) {
+        return null;
+    }
+    var letter_start = out.items.len;
+    var k: usize = 0;
+    while (k < count) : (k += 1) {
+        if (letterPronunciation(text[start + k * 2])) |pron| {
+            letter_start = out.items.len;
+            try appendPronString(allocator, voice, out, pron, is_phrase_start and k == 0);
+        }
+    }
+    if (has_s and out.items.len > letter_start)
+        try appendInflectedEnding(allocator, voice, out, letter_start, "s", "Z", false);
+    return end;
+}
+
+const RomanMatch = struct { value: u32, regnal: bool };
+
+fn parseRomanValue(raw: []const u8) ?u32 {
+    if (raw.len == 0 or raw.len > 7) return null;
+    for (raw) |ch| {
+        if (ch != 'I' and ch != 'V' and ch != 'X') return null;
+    }
+    const table = [_]struct { sym: []const u8, val: u32 }{
+        .{ .sym = "I", .val = 1 },       .{ .sym = "II", .val = 2 },      .{ .sym = "III", .val = 3 },
+        .{ .sym = "IV", .val = 4 },      .{ .sym = "V", .val = 5 },       .{ .sym = "VI", .val = 6 },
+        .{ .sym = "VII", .val = 7 },     .{ .sym = "VIII", .val = 8 },    .{ .sym = "IX", .val = 9 },
+        .{ .sym = "X", .val = 10 },      .{ .sym = "XI", .val = 11 },     .{ .sym = "XII", .val = 12 },
+        .{ .sym = "XIII", .val = 13 },   .{ .sym = "XIV", .val = 14 },    .{ .sym = "XV", .val = 15 },
+        .{ .sym = "XVI", .val = 16 },    .{ .sym = "XVII", .val = 17 },   .{ .sym = "XVIII", .val = 18 },
+        .{ .sym = "XIX", .val = 19 },    .{ .sym = "XX", .val = 20 },     .{ .sym = "XXI", .val = 21 },
+        .{ .sym = "XXII", .val = 22 },   .{ .sym = "XXIII", .val = 23 },  .{ .sym = "XXIV", .val = 24 },
+        .{ .sym = "XXV", .val = 25 },    .{ .sym = "XXVI", .val = 26 },   .{ .sym = "XXVII", .val = 27 },
+        .{ .sym = "XXVIII", .val = 28 }, .{ .sym = "XXIX", .val = 29 },   .{ .sym = "XXX", .val = 30 },
+    };
+    for (table) |entry| if (std.mem.eql(u8, raw, entry.sym)) return entry.val;
+    return null;
+}
+
+fn parseRomanInContext(raw: []const u8, prev_word: []const u8, before: []const u8, after: []const u8) ?RomanMatch {
+    const val = parseRomanValue(raw) orelse return null;
+    const regnal_names = &.{
+        "john", "paul", "leo", "pius", "benedict", "gregory", "innocent", "boniface",
+        "clement", "urban", "alexander", "nicholas", "stephen", "sixtus", "julius",
+        "adrian", "francis", "henry", "charles", "louis", "edward", "george", "elizabeth",
+        "philip", "james", "richard", "william", "pope", "king", "queen", "emperor",
+        "tsar", "czar", "duke", "prince", "frederick", "ferdinand", "constantine", "justinian",
+    };
+    const structural_names = &.{
+        "part", "book", "chapter", "section", "article", "session", "volume", "act",
+        "scene", "council", "vatican", "war", "question", "treatise", "canon", "supplement",
+        "objection", "appendix", "table", "figure", "phase", "stage", "tier", "type",
+        "class", "grade", "level", "mark", "apollo", "voyager", "world",
+    };
+    if (wordAmong(prev_word, regnal_names)) return .{ .value = val, .regnal = true };
+    if (wordAmong(prev_word, structural_names)) return .{ .value = val, .regnal = false };
+    // Hyphenated Roman pair (e.g. Part I-II, Part II-II)
+    const trimmed_before = std.mem.trimEnd(u8, before, " \t");
+    if (trimmed_before.len >= 2 and trimmed_before[trimmed_before.len - 1] == '-') {
+        var k = trimmed_before.len - 1;
+        while (k > 0 and std.ascii.isUpper(trimmed_before[k - 1])) k -= 1;
+        if (parseRomanValue(trimmed_before[k .. trimmed_before.len - 1]) != null)
+            return .{ .value = val, .regnal = false };
+    }
+    if (after.len >= 2 and after[0] == '-' and parseRomanValue(blk: {
+        var k: usize = 1;
+        while (k < after.len and std.ascii.isUpper(after[k])) k += 1;
+        break :blk after[1..k];
+    }) != null) return .{ .value = val, .regnal = false };
+    // Multi-letter Roman numerals II..XXX are unambiguous except single I, V, X.
+    if (raw.len >= 2) {
+        if (after.len > 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_')) return null;
+        if (before.len > 0 and (std.ascii.isAlphanumeric(before[before.len - 1]) or before[before.len - 1] == '_')) return null;
+        return .{ .value = val, .regnal = false };
+    }
+    return null;
+}
+
+fn bareMonthOrWeekday(typed_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+    if (after.len > 0 and after[0] == '.') return null;
+    if (reading.weekday(typed_word)) |full_day| {
+        const rest = std.mem.trimStart(u8, after, " \t");
+        if (rest.len >= 2 and rest[0] == ',') {
+            const after_comma = std.mem.trimStart(u8, rest[1..], " \t");
+            if (after_comma.len > 0 and std.ascii.isDigit(after_comma[0])) return full_day;
+            const nw = followingWord(rest[1..]);
+            if (reading.monthId(nw) != null) return full_day;
+        }
+        return null;
+    }
+    if (typed_word.len == 3 or std.mem.eql(u8, typed_word, "sept")) {
+        if (reading.monthId(typed_word)) |m| {
+            const full = reading.months[m - 1];
+            if (std.mem.eql(u8, typed_word, full)) return null; // "may"
+            // "Dec 21, 2026" or "19 Dec 2026"
+            const nw = followingWord(after);
+            if (nw.len >= 1 and nw.len <= 2) {
+                if (std.fmt.parseInt(u8, nw, 10)) |day| {
+                    if (reading.validDay(2000, m, day)) return full;
+                } else |_| {}
+            }
+            if (nw.len == 4) {
+                if (std.fmt.parseInt(u16, nw, 10)) |yr| {
+                    if (yr >= 1000 and yr <= 2199) {
+                        const pw = std.mem.trimEnd(u8, before, " \t");
+                        var ds = pw.len;
+                        while (ds > 0 and std.ascii.isDigit(pw[ds - 1])) ds -= 1;
+                        if (pw.len - ds >= 1 and pw.len - ds <= 2) {
+                            if (std.fmt.parseInt(u8, pw[ds..], 10)) |day| {
+                                if (reading.validDay(yr, m, day)) return full;
+                            } else |_| {}
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    }
+    return null;
+}
+
+fn isAlwaysInitialism(raw: []const u8, after: []const u8) bool {
+    const exact = [_][]const u8{
+        "AI",  "OS",  "EST", "ET",  "IDE", "AST", "AR",  "UN",
+        "DOI", "EV",  "NES", "EE",  "ROI", "IMO", "IO",  "UI",
+        "ST",  "OOP", "VM",  "VCS", "API", "CPU", "GPU", "LLM",
+        "PNG", "GMO", "UAV", "ESC", "EP",  "PDF", "URL", "SQL",
+    };
+    for (exact) |tok| if (std.mem.eql(u8, raw, tok)) return true;
+    if (std.mem.eql(u8, raw, "CO") and after.len > 0 and std.ascii.isDigit(after[0])) return true;
+    return false;
+}
+
+fn isPronounceableAcronym(raw: []const u8) bool {
+    const words = [_][]const u8{
+        "FLOP", "NASA", "RAM", "LAN", "WAN", "BLOB", "CRUD", "BIOS", "MIPS",
+        "LISP", "UNIX", "ANSI", "NIST", "CERN", "JSON", "PAC", "DOS", "ELF",
+        "RAW",  "LAB",  "PEW", "SAG", "NET", "FUSE", "WOFF", "UUID", "JPEG",
+    };
+    for (words) |w| if (std.mem.eql(u8, raw, w)) return true;
+    return false;
+}
+
+fn jobInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+    const is_poss = std.mem.eql(u8, raw_word, "Job's");
+    if (!is_poss and !std.mem.eql(u8, raw_word, "Job")) return null;
+    const pron = if (is_poss) "JH OW1 B Z" else "JH OW1 B";
+    if (reading.startsWithChapterVerse(after)) return pron;
+    const next = followingWord(after);
+    const plain_next = &.{
+        "search", "market", "posting", "postings", "title", "titles", "description", "descriptions",
+        "interview", "interviews", "offer", "offers", "application", "applications", "opening",
+        "openings", "growth", "cut", "cuts", "loss", "losses", "security", "training", "board",
+        "boards", "site", "sites", "queue", "queues", "runner", "runners", "status", "id",
+        "failed", "completed", "control", "scheduler", "listing", "listings", "hunting",
+        "seeker", "seekers", "satisfaction", "performance", "creation", "opportunity", "opportunities",
+        "fair", "fairs", "center", "centre", "done", "well",
+    };
+    if (wordAmong(next, plain_next)) return null;
+    var pref = before;
+    const prev = takePrecedingWord(&pref);
+    const plain_prev = &.{
+        "good", "great", "nice", "bad", "new", "old", "dream", "day", "night", "first", "last",
+        "next", "best", "worst", "real", "hard", "easy", "side", "odd", "inside", "paint",
+        "hand", "nose", "cron", "batch", "build", "background", "print", "test", "a", "an",
+        "the", "my", "your", "his", "her", "our", "their", "this", "that", "every", "any", "no",
+    };
+    if (wordAmong(prev, plain_prev)) return null;
+    if (is_poss) return pron;
+    // Mid-sentence capitalized "Job" (e.g. "Book of Job", "patience of Job", "to Job", "answered Job")
+    const trimmed_before = std.mem.trimEnd(u8, before, " \t\"'([{");
+    const at_start = trimmed_before.len == 0 or std.mem.indexOfScalar(u8, ".!?;:\r\n", trimmed_before[trimmed_before.len - 1]) != null;
+    if (!at_start) return pron;
+    // Sentence-initial "Job": biblical person/book when followed by narrative/biographical verbs or comma.
+    if (after.len > 0 and (after[0] == ',' or after[0] == '.')) return pron;
+    if (wordAmong(next, &.{
+        "was", "is", "had", "has", "did", "said", "answered", "replied", "spoke", "prayed",
+        "cried", "cursed", "rose", "fell", "lived", "died", "knew", "went", "made", "sent",
+        "offered", "tore", "heard", "saw", "stood", "sat", "and", "also", "then", "never",
+    })) return pron;
+    return null;
+}
+
+fn polishInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, raw_word, "Polish")) return null;
+    const trimmed_before = std.mem.trimEnd(u8, before, " \t\"'([{");
+    const at_start = trimmed_before.len == 0 or std.mem.indexOfScalar(u8, ".!?;:\r\n", trimmed_before[trimmed_before.len - 1]) != null;
+    if (!at_start) return "P OW1 L IH0 SH";
+    const next = followingWord(after);
+    if (wordAmong(next, &.{ "the", "a", "an", "your", "my", "this", "that", "it", "them", "up", "off" })) return null;
+    return "P OW1 L IH0 SH";
+}
+
+fn appendBiblicalEncoded(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    encoded: []const u8,
+    is_phrase_start: bool,
+) !bool {
+    const start = out.items.len;
+    for (encoded) |code| {
+        const dec = biblical_names.decodePhone(code) orelse {
+            out.shrinkRetainingCapacity(start);
+            return false;
+        };
+        const pid = voice.findPhonemeId(dec.name) orelse {
+            out.shrinkRetainingCapacity(start);
+            return false;
+        };
+        try out.append(allocator, .{
+            .phoneme_id = pid,
+            .stress = dec.stress,
+            .pos_in_word = 2,
+            .pos_in_phrase = if (is_phrase_start) 0 else 1,
+        });
+    }
+    if (out.items.len == start) return false;
+    if (out.items.len == start + 1) out.items[start].pos_in_word = 0 else markJoinedWord(out.items[start..]);
+    return true;
+}
+
+fn appendBiblicalProper(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    raw_word: []const u8,
+    word_lower: []const u8,
+    is_phrase_start: bool,
+) !bool {
+    if (raw_word.len < 3 or !std.ascii.isUpper(raw_word[0])) return false;
+    // Skip ALL-CAPS tokens so acronyms are never mistaken for proper names.
+    var all_caps = true;
+    for (raw_word) |ch| if (std.ascii.isLower(ch)) {
+        all_caps = false;
+        break;
+    };
+    if (all_caps) return false;
+    const start = out.items.len;
+    if (biblical_names.lookup(word_lower)) |enc| {
+        if (try appendBiblicalEncoded(allocator, voice, out, enc, is_phrase_start)) return true;
+    }
+    // Possessive 's (e.g. Hezekiah's, Nebuchadnezzar's)
+    if (possessiveStem(word_lower)) |stem| {
+        if (biblical_names.lookup(stem)) |enc| {
+            if (try appendBiblicalEncoded(allocator, voice, out, enc, is_phrase_start)) {
+                try appendInflectedEnding(allocator, voice, out, start, "s", "Z", false);
+                return true;
+            }
+        }
+    }
+    // Plural -s (e.g. Moabites, Amalekites, Gileadites)
+    if (word_lower.len > 4 and word_lower[word_lower.len - 1] == 's') {
+        const stem = word_lower[0 .. word_lower.len - 1];
+        if (biblical_names.lookup(stem)) |enc| {
+            if (try appendBiblicalEncoded(allocator, voice, out, enc, is_phrase_start)) {
+                try appendInflectedEnding(allocator, voice, out, start, "s", "Z", false);
+                return true;
+            }
+        }
+    }
+    // Productive demonym -ite / -ites (e.g. Gileadite, Gileadites, Moabite, Midianite)
+    const is_ites = word_lower.len > 7 and std.mem.endsWith(u8, word_lower, "ites");
+    const is_ite = !is_ites and word_lower.len > 6 and std.mem.endsWith(u8, word_lower, "ite");
+    if (is_ite or is_ites) {
+        const stem = word_lower[0 .. word_lower.len - @as(usize, if (is_ites) 4 else 3)];
+        if (biblical_names.lookup(stem)) |enc| {
+            if (try appendBiblicalEncoded(allocator, voice, out, enc, is_phrase_start)) {
+                try appendPronString(allocator, voice, out, if (is_ites) "AY2 T S" else "AY2 T", false);
+                markJoinedWord(out.items[start..]);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn appendTransparentPrefix(
+    allocator: std.mem.Allocator,
+    voice: *const ovox.Voice,
+    out: *std.ArrayList(PhonemeTarget),
+    word: []const u8,
+    is_phrase_start: bool,
+) !bool {
+    const PrefixSpec = struct { text: []const u8, pron: []const u8, primary_prefix: bool, min_tail: usize, allow_spelling: bool };
+    const prefixes = [_]PrefixSpec{
+        .{ .text = "counter", .pron = "K AW2 N T ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "pseudo", .pron = "S UW2 D OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "crypto", .pron = "K R IH2 P T OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "micro", .pron = "M AY1 K R OW0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "macro", .pron = "M AE1 K R OW0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "multi", .pron = "M AH1 L T IY0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "proto", .pron = "P R OW2 T OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "cyber", .pron = "S AY2 B ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "hyper", .pron = "HH AY2 P ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "super", .pron = "S UW2 P ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "inter", .pron = "IH2 N T ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "intra", .pron = "IH2 N T R AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "infra", .pron = "IH2 N F R AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "ultra", .pron = "AH2 L T R AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "neuro", .pron = "N UH2 R OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "under", .pron = "AH2 N D ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "local", .pron = "L OW1 K AH0 L", .primary_prefix = true, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "meta", .pron = "M EH1 T AH0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "mono", .pron = "M AA1 N OW0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "auto", .pron = "AO1 T OW0", .primary_prefix = true, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "anti", .pron = "AE2 N T IY0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "post", .pron = "P OW2 S T", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "over", .pron = "OW2 V ER0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "tele", .pron = "T EH2 L AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "mega", .pron = "M EH2 G AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "giga", .pron = "G IH2 G AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "tera", .pron = "T EH2 R AH0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "nano", .pron = "N AE2 N OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "pico", .pron = "P IY2 K OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = true },
+        .{ .text = "semi", .pron = "S EH2 M IY0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "omni", .pron = "AA2 M N IY0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "poly", .pron = "P AA2 L IY0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "pre", .pron = "P R IY2", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "non", .pron = "N AA2 N", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "sub", .pron = "S AH2 B", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "bio", .pron = "B AY2 OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "geo", .pron = "JH IY2 OW0", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "mis", .pron = "M IH2 S", .primary_prefix = false, .min_tail = 4, .allow_spelling = false },
+        .{ .text = "up", .pron = "AH1 P", .primary_prefix = true, .min_tail = 5, .allow_spelling = false },
+    };
+    for (prefixes) |pref| {
+        if (word.len < pref.text.len + pref.min_tail) continue;
+        if (!std.mem.startsWith(u8, word, pref.text)) continue;
+        const tail = word[pref.text.len..];
+        const start = out.items.len;
+        const stored = lookupVoiceDict(voice, tail);
+        // For productive pre-/sub-/de- verbs/nouns whose root is regular enough to be pruned from compact.ovox
+        // (e.g. precompile, submodule, deserialize), check whether a regular inflection of tail is in dict!
+        const attested_tail = stored != null or hasProductiveVerbBase(voice, tail) or blk: {
+            if (tail.len < 5 or tail.len > 252) break :blk false;
+            var buf: [255]u8 = undefined;
+            @memcpy(buf[0..tail.len], tail);
+            buf[tail.len] = 's';
+            if (lookupVoiceDict(voice, buf[0 .. tail.len + 1]) != null) break :blk true;
+            break :blk false;
+        };
+        try appendPronString(allocator, voice, out, pref.pron, is_phrase_start);
+        const tail_start = out.items.len;
+        if (stored) |pron| {
+            try appendDictionaryPron(allocator, voice, out, pron, false);
+        } else if (try appendKnownInflection(allocator, voice, out, tail, false)) {
+            // Resolved via regular inflection of dictionary stem
+        } else if ((pref.allow_spelling or attested_tail) and options.learned_spelling and try appendSpelling(allocator, voice, out, tail, false)) {
+            // Resolved via neural spelling model on attested or combining-form tail
+        } else {
+            out.shrinkRetainingCapacity(start);
+            continue;
+        }
+        if (out.items.len == tail_start) {
+            out.shrinkRetainingCapacity(start);
+            continue;
+        }
+        if (pref.primary_prefix) {
+            for (out.items[tail_start..]) |*ph| {
+                if (ph.stress == 1) ph.stress = 2;
+            }
+        }
+        markJoinedWord(out.items[start..]);
+        return true;
+    }
+    return false;
 }
 
 fn appendLtsFallback(
@@ -2524,4 +3281,42 @@ test "read distinguishes status, adverbs, passive and inverted commands" {
     try std.testing.expectEqualStrings("R IY1 D", readInContext("read", "That was an easy ", " last week.").?);
     try std.testing.expectEqual(homograph.Role.verb, homographRole("close", "Close", "", " button").?);
     try std.testing.expect(homographRole("close", "Close", "", "-up image") == null);
+    try std.testing.expect(homographRole("close", "close", ", ", " by the edge") == null);
+}
+
+test "context-sensitive Job and Polish preserve plain-word readings" {
+    try std.testing.expectEqualStrings("JH OW1 B", jobInContext("Job", "", " was an upright man.").?);
+    try std.testing.expectEqualStrings("JH OW1 B", jobInContext("Job", "In the Book of ", ", we read.").?);
+    try std.testing.expectEqualStrings("JH OW1 B", jobInContext("Job", "", " 19:25").?);
+    try std.testing.expect(jobInContext("job", "He needs to find a ", ".") == null);
+    try std.testing.expect(jobInContext("Job", "Good ", " on the project.") == null);
+    try std.testing.expect(jobInContext("Job", "", " postings increased.") == null);
+    try std.testing.expectEqualStrings("P OW1 L IH0 SH", polishInContext("Polish", "French, German, and ", ".").?);
+    try std.testing.expect(polishInContext("polish", "To ", " the steel.") == null);
+    try std.testing.expect(polishInContext("Polish", "", " the silver.") == null);
+}
+
+test "Roman numerals distinguish regnal ordinals and structural cardinals" {
+    const papal = parseRomanInContext("II", "paul", "John Paul ", ".").?;
+    try std.testing.expectEqual(@as(u32, 2), papal.value);
+    try std.testing.expect(papal.regnal);
+    const vatican = parseRomanInContext("II", "vatican", "Vatican ", ".").?;
+    try std.testing.expectEqual(@as(u32, 2), vatican.value);
+    try std.testing.expect(!vatican.regnal);
+    const part = parseRomanInContext("I", "part", "Part ", "-II").?;
+    try std.testing.expectEqual(@as(u32, 1), part.value);
+    try std.testing.expect(!part.regnal);
+    try std.testing.expect(parseRomanInContext("I", "when", "When ", " arrived.") == null);
+}
+
+test "numeric ranges, currency symbols, and scales match cleanly" {
+    try std.testing.expect(isNumericRangeHyphen("1922-1992", 4));
+    try std.testing.expect(isNumericRangeHyphen("20:1-17", 4));
+    try std.testing.expect(!isNumericRangeHyphen("2026-12-14", 4));
+    try std.testing.expect(!isNumericRangeHyphen("555-1234", 3));
+    try std.testing.expectEqualStrings("euro", currencyStart("€12.99", 0).?.singular);
+    try std.testing.expectEqualStrings("pound", currencyStart("£4.50", 0).?.singular);
+    try std.testing.expectEqualStrings("yen", currencyStart("¥500", 0).?.singular);
+    try std.testing.expectEqualStrings("thousand", currencyScaleMatch("k").?.word);
+    try std.testing.expectEqualStrings("million", currencyScaleMatch("M").?.word);
 }

@@ -28,8 +28,24 @@ pub fn fromFlags(flags: u32) Settings {
 
 pub const months = [_][]const u8{ "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december" };
 pub fn monthId(s: []const u8) ?u8 {
+    if (std.ascii.eqlIgnoreCase(s, "sept")) return 9;
     for (months, 1..) |m, i| if (std.ascii.eqlIgnoreCase(m, s) or std.ascii.eqlIgnoreCase(m[0..3], s)) return @intCast(i);
     return null;
+}
+pub fn weekday(s: []const u8) ?[]const u8 {
+    const pairs = .{
+        .{ "mon", "monday" },     .{ "tue", "tuesday" },  .{ "tues", "tuesday" },
+        .{ "wed", "wednesday" },  .{ "thu", "thursday" }, .{ "thur", "thursday" },
+        .{ "thurs", "thursday" }, .{ "fri", "friday" },   .{ "sat", "saturday" },
+        .{ "sun", "sunday" },
+    };
+    inline for (pairs) |pair| if (std.ascii.eqlIgnoreCase(s, pair[0])) return pair[1];
+    return null;
+}
+fn isFourDigitYear(s: []const u8) bool {
+    if (s.len != 4) return false;
+    const val = std.fmt.parseInt(u16, s, 10) catch return false;
+    return val >= 1000 and val <= 2199;
 }
 pub fn validDay(y: u16, m: u8, d: u8) bool {
     if (y > 9999 or m == 0 or m > 12 or d == 0) return false;
@@ -82,10 +98,20 @@ fn previous(s: *[]const u8) []const u8 {
 pub fn yearContext(before: []const u8, after: []const u8) bool {
     var prev = before;
     const p = previous(&prev);
-    var next = std.mem.tokenizeAny(u8, after, " \t\n\r,.;:!?");
+    var next = std.mem.tokenizeAny(u8, after, " \t\n\r,.;:!?()[]");
     const n = next.next() orelse "";
-    if (among(n, "was is will began ended marked saw marks brought bc ad bce ce")) return true;
-    if (among(p, "in since until during from by year circa between through around after before copyright")) return true;
+    if (among(n, "was is will began ended marked saw marks brought bc ad bce ce gmt utc est edt pst pdt cst cdt")) return true;
+    if (std.ascii.eqlIgnoreCase(n, "to")) {
+        if (next.next()) |n2| if (isFourDigitYear(n2)) return true;
+    }
+    if (after.len >= 5 and after[0] == '-' and isFourDigitYear(after[1..5]) and (after.len == 5 or !std.ascii.isAlphanumeric(after[5]))) return true;
+    if (among(p, "in since until during from by year circa between through around after before copyright of early mid late spring summer fall autumn winter")) return true;
+    if (std.ascii.eqlIgnoreCase(p, "to") and isFourDigitYear(previous(&prev))) return true;
+    if (before.len >= 5 and before[before.len - 1] == '-' and isFourDigitYear(before[before.len - 5 .. before.len - 1])) return true;
+    const trimmed_before = std.mem.trimEnd(u8, before, " \t");
+    const trimmed_after = std.mem.trimStart(u8, after, " \t");
+    if (trimmed_before.len > 0 and trimmed_before[trimmed_before.len - 1] == '(' and
+        trimmed_after.len > 0 and trimmed_after[0] == ')') return true;
     if (monthId(p) != null) return true;
     if (p.len > 2 and among(p[p.len - 2 ..], "st nd rd th") and std.ascii.isDigit(p[0])) return monthId(previous(&prev)) != null;
     if (std.fmt.parseInt(u8, p, 10)) |_| {
@@ -93,6 +119,61 @@ pub fn yearContext(before: []const u8, after: []const u8) bool {
     } else |_| {}
     return false;
 }
+pub fn bibleBook(word: []const u8) ?[]const u8 {
+    const pairs = .{
+        .{ "gen", "genesis" },             .{ "ex", "exodus" },              .{ "exod", "exodus" },
+        .{ "lev", "leviticus" },           .{ "num", "numbers" },            .{ "deut", "deuteronomy" },
+        .{ "dt", "deuteronomy" },          .{ "josh", "joshua" },            .{ "judg", "judges" },
+        .{ "jgs", "judges" },              .{ "sam", "samuel" },             .{ "kgs", "kings" },
+        .{ "chr", "chronicles" },          .{ "neh", "nehemiah" },           .{ "esth", "esther" },
+        .{ "ps", "psalm" },                .{ "pss", "psalms" },             .{ "prov", "proverbs" },
+        .{ "prv", "proverbs" },            .{ "eccl", "ecclesiastes" },      .{ "eccles", "ecclesiastes" },
+        .{ "isa", "isaiah" },              .{ "is", "isaiah" },              .{ "jer", "jeremiah" },
+        .{ "lam", "lamentations" },        .{ "ezek", "ezekiel" },           .{ "ezech", "ezekiel" },
+        .{ "dan", "daniel" },              .{ "hos", "hosea" },              .{ "obad", "obadiah" },
+        .{ "mic", "micah" },               .{ "nah", "nahum" },              .{ "hab", "habakkuk" },
+        .{ "zeph", "zephaniah" },          .{ "hag", "haggai" },             .{ "zech", "zechariah" },
+        .{ "mal", "malachi" },             .{ "wis", "wisdom" },             .{ "sir", "sirach" },
+        .{ "ecclus", "sirach" },           .{ "tob", "tobit" },              .{ "jdt", "judith" },
+        .{ "macc", "maccabees" },          .{ "bar", "baruch" },             .{ "mt", "matthew" },
+        .{ "matt", "matthew" },            .{ "mk", "mark" },                .{ "lk", "luke" },
+        .{ "jn", "john" },                 .{ "rom", "romans" },             .{ "cor", "corinthians" },
+        .{ "gal", "galatians" },           .{ "eph", "ephesians" },          .{ "phil", "philippians" },
+        .{ "col", "colossians" },          .{ "thess", "thessalonians" },    .{ "tim", "timothy" },
+        .{ "phlm", "philemon" },           .{ "heb", "hebrews" },            .{ "jas", "james" },
+        .{ "pet", "peter" },               .{ "rev", "revelation" },         .{ "apoc", "revelation" },
+    };
+    inline for (pairs) |pair| if (std.ascii.eqlIgnoreCase(word, pair[0])) return pair[1];
+    return null;
+}
+
+pub fn startsWithChapterVerse(after: []const u8) bool {
+    var rest = std.mem.trimStart(u8, after, " \t");
+    if (rest.len > 0 and rest[0] == '.') rest = std.mem.trimStart(u8, rest[1..], " \t");
+    var i: usize = 0;
+    while (i < rest.len and std.ascii.isDigit(rest[i])) : (i += 1) {}
+    if (i == 0 or i > 3 or i + 1 >= rest.len or rest[i] != ':') return false;
+    return std.ascii.isDigit(rest[i + 1]);
+}
+
+pub fn structuralAbbrev(word: []const u8, after_dot: []const u8) ?[]const u8 {
+    const rest = std.mem.trimStart(u8, after_dot, " \t");
+    if (rest.len == 0) return null;
+    const followed_by_num = std.ascii.isDigit(rest[0]) or
+        (std.ascii.eqlIgnoreCase(word, "suppl") and (rest[0] == 'Q' or rest[0] == 'q')) or
+        (rest[0] == 'I' or rest[0] == 'V' or rest[0] == 'X');
+    if (!followed_by_num) return null;
+    const pairs = .{
+        .{ "q", "question" },      .{ "qq", "questions" },   .{ "art", "article" },
+        .{ "obj", "objection" },   .{ "suppl", "supplement" }, .{ "can", "canon" },
+        .{ "ch", "chapter" },      .{ "chap", "chapter" },   .{ "vol", "volume" },
+        .{ "sec", "section" },     .{ "sect", "section" },   .{ "no", "number" },
+        .{ "fig", "figure" },      .{ "par", "paragraph" },
+    };
+    inline for (pairs) |pair| if (std.ascii.eqlIgnoreCase(word, pair[0])) return pair[1];
+    return null;
+}
+
 pub fn abbreviation(s: []const u8, dot: usize) ?[]const u8 {
     if (dot >= s.len or s[dot] != '.') return null;
     var start = dot;
@@ -241,6 +322,15 @@ test "American and ISO dates reject impossible dates and preserve the next token
     try expect(yearContext("December 14th, ", "."));
     try expect(yearContext("", " was a great year."));
     try expect(!yearContext("I have ", " pens."));
+    try expect(yearContext("(", ")"));
+    try expect(yearContext("", "-1992"));
+    try expect(yearContext("1922-", "."));
+    try expect(startsWithChapterVerse(" 5:3-12"));
+    try expect(!startsWithChapterVerse(" Everest"));
+    try std.testing.expectEqualStrings("matthew", bibleBook("Mt").?);
+    try std.testing.expectEqualStrings("question", structuralAbbrev("Q", " 1").?);
+    try std.testing.expectEqualStrings("article", structuralAbbrev("Art", " 2").?);
+    try std.testing.expectEqualStrings("objection", structuralAbbrev("Obj", " 1").?);
 }
 
 test "short names and fallback support the whole scalar range" {

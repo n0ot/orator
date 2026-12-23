@@ -22,6 +22,8 @@ test {
     _ = student_index;
     _ = g2p;
     _ = reading;
+    _ = @import("biblical_names.zig");
+    _ = @import("homograph.zig");
 }
 
 test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, and cancel" {

@@ -8,7 +8,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(bool, "unicode_names", b.option(bool, "unicode-names", "Include Unicode character names for key echo") orelse true);
     options.addOption(bool, "learned_spelling", true);
-    options.addOption(bool, "productive_word_rules", false);
+    options.addOption(bool, "productive_word_rules", true);
     const WeakWords = enum { none, timing, reduced, budget, contextual };
     options.addOption(WeakWords, "klatt_weak_words", .none);
     options.addOption(bool, "klatt_compact_comma", false);
