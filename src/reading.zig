@@ -185,7 +185,7 @@ pub fn structuralAbbrev(word: []const u8, after_dot: []const u8) ?[]const u8 {
         (std.ascii.eqlIgnoreCase(word, "suppl") and (rest[0] == 'Q' or rest[0] == 'q') and (rest.len == 1 or rest[1] == '.' or rest[1] == ' '));
     if (!followed_by_num and (rest[0] == 'I' or rest[0] == 'V' or rest[0] == 'X')) {
         var k: usize = 0;
-        while (k < rest.len and std.ascii.isAlphanumeric(rest[k])) : (k += 1) {}
+        while (k < rest.len and (std.ascii.isAlphanumeric(rest[k]) or rest[k] == '\'')) : (k += 1) {}
         const tok = rest[0..k];
         if (isBoundedRomanToken(tok)) {
             if (tok.len >= 2) {
@@ -382,6 +382,8 @@ test "American and ISO dates reject impossible dates and preserve the next token
     try std.testing.expectEqualStrings("question", structuralAbbrev("Q", " I, Art. 2").?);
     // Plain sentence endings before "I", "It", "Very", or digits must not trigger structuralAbbrev.
     try expect(structuralAbbrev("no", " I agreed.") == null);
+    try expect(structuralAbbrev("No", " I'm fine.") == null);
+    try expect(structuralAbbrev("No", " I'll go.") == null);
     try expect(structuralAbbrev("no", " 5 minutes later.") == null);
     try expect(structuralAbbrev("can", " I will help.") == null);
     try expect(structuralAbbrev("art", " It inspires me.") == null);

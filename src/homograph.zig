@@ -195,8 +195,8 @@ fn verbContext(before: []const u8, after: []const u8) bool {
     // Quantifier or relative-pronoun subject taking an object ("Some use it daily", "Systems which use the API").
     if (object and among(previous, &.{ "some", "many", "most", "few", "others", "several", "who", "which" }) and
         (preceding.len == 0 or !among(preceding, &.{ "of", "for", "in", "on", "at", "with", "by", "from", "to", "as", "into", "about", "without" }))) return true;
-    // Plural antecedent + relative pronoun subject ("Systems which use Python", "Commands that record output").
-    if (among(previous, &.{ "which", "who", "that" }) and preceding.len > 2 and std.ascii.endsWithIgnoreCase(preceding, "s") and
+    // Plural antecedent + non-complementizer relative pronoun ("Systems which use Python", "Users who record audio").
+    if (among(previous, &.{ "which", "who" }) and preceding.len > 2 and std.ascii.endsWithIgnoreCase(preceding, "s") and
         !among(preceding, &.{ "is", "was", "has", "as", "his", "this", "its", "thus", "plus", "across", "less", "unless" }) and
         !among(next, &.{ "is", "was", "are", "were", "has", "had", "will", "would", "can", "could", "of", "in", "on", "for", "to" })) return true;
     if (clauseStart(before) and (object or
@@ -373,8 +373,11 @@ fn extraReading(word: []const u8, before: []const u8, after: []const u8) ?[]cons
             clauseStart(before) and next.len > 0 and !among(next, &.{ "of", "is", "was", "are", "were", "for", "from", "to", "in" }))
             return pair.verb;
         if (verbContext(before, after)) return pair.verb;
+        if (determiner(prev) and (!std.ascii.eqlIgnoreCase(prev, "that") or
+            !among(next, &.{ "to", "a", "an", "the", "it", "them", "us", "me", "him", "her", "this", "that", "these", "those" })))
+            return pair.nonverb;
         if (std.mem.eql(u8, word, "incense") or std.mem.eql(u8, word, "house") or std.mem.eql(u8, word, "desert") or std.mem.eql(u8, word, "console") or std.mem.eql(u8, word, "excuse") or std.mem.eql(u8, word, "address") or std.mem.eql(u8, word, "conflict") or std.mem.eql(u8, word, "defect") or std.mem.eql(u8, word, "segment") or std.mem.eql(u8, word, "digest") or std.mem.eql(u8, word, "compound") or std.mem.eql(u8, word, "impact")) {
-            if (determiner(prev) or among(prev, &.{ "of", "in", "on", "for", "with", "without", "into", "sweet", "strange", "perpetual", "burn", "offer", "burning", "fantasy", "game", "video", "home", "email", "ip", "mac", "street", "web", "severe", "armed", "small", "elf" }))
+            if (among(prev, &.{ "of", "in", "on", "for", "with", "without", "into", "sweet", "strange", "perpetual", "burn", "offer", "burning", "fantasy", "game", "video", "home", "email", "ip", "mac", "street", "web", "severe", "armed", "small", "elf" }))
                 return pair.nonverb;
         }
         const score = grammar(&collect(before, after));
@@ -616,4 +619,7 @@ test "extended homograph rules cover content, rebel, incense, bow, lead, and inf
     // Relative "which" and pronoun "some" take verb "use" (Y UW1 Z), not noun "use" (Y UW1 S).
     try std.testing.expectEqualStrings("Y UW1 Z", predict("use", "Systems which ", " standard input.", null).?);
     try std.testing.expectEqualStrings("Y UW1 Z", predict("use", "Some ", " it daily.", null).?);
+    // Complementizer "that" after 3rd-person -s verbs must not force verb stress on subject nouns.
+    try std.testing.expectEqualStrings("P R AA1 JH EH0 K T", predict("project", "This means that ", " failed.", null).?);
+    try std.testing.expectEqualStrings("AA1 B JH EH0 K T", predict("object", "This ensures that ", " stays valid.", null).?);
 }

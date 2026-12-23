@@ -2788,8 +2788,9 @@ fn bareMonthOrWeekday(raw_word: []const u8, typed_word: []const u8, before: []co
             const after_comma = std.mem.trimStart(u8, rest[1..], " \t");
             if (after_comma.len > 0 and std.ascii.isDigit(after_comma[0])) return full_day;
             if (after_comma.len > 0 and std.ascii.isUpper(after_comma[0])) {
-                const nw = followingWord(after_comma);
-                if (reading.monthId(nw) != null) return full_day;
+                var k: usize = 0;
+                while (k < after_comma.len and std.ascii.isAlphabetic(after_comma[k])) : (k += 1) {}
+                if (reading.monthId(after_comma[0..k]) != null) return full_day;
             }
         }
         return null;
@@ -3480,6 +3481,7 @@ test "Roman numerals distinguish regnal ordinals, structural cardinals, and pron
     try std.testing.expectEqual(@as(u32, 6), parseRomanInContext("VI", "session", "Session ", ".").?.value);
     // Bare weekday/month expansion requires capitalized tokens.
     try std.testing.expectEqualStrings("saturday", bareMonthOrWeekday("Sat", "sat", "", ", 19 Dec 2026").?);
+    try std.testing.expectEqualStrings("saturday", bareMonthOrWeekday("Sat", "sat", "", ", Dec 19").?);
     try std.testing.expect(bareMonthOrWeekday("sat", "sat", "He ", ", 5 minutes later") == null);
     try std.testing.expect(bareMonthOrWeekday("sun", "sun", "In the ", ", 20 degrees") == null);
     try std.testing.expect(bareMonthOrWeekday("Sat", "sat", "", ", may I ask") == null);
