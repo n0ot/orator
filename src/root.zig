@@ -251,14 +251,18 @@ test "streaming trims trailing silence, flows across single line wraps, and infl
     {
         const inline_text = "foo left brace bar right brace baz";
         const wrapped_text = "foo\nleft brace\nbar\nright brace\nbaz";
-        const para_text = "foo.\n\nbar.";
+        const single_nl_pair = "foo\nbar";
+        const para_text = "foo\n\nbar";
         var st_in: ?*Stream = null;
         var st_wr: ?*Stream = null;
+        var st_sn: ?*Stream = null;
         var st_pa: ?*Stream = null;
         try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, inline_text.ptr, &p1, &st_in));
         defer engine.orator_stream_close(st_in);
         try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, wrapped_text.ptr, &p1, &st_wr));
         defer engine.orator_stream_close(st_wr);
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, single_nl_pair.ptr, &p1, &st_sn));
+        defer engine.orator_stream_close(st_sn);
         try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, para_text.ptr, &p1, &st_pa));
         defer engine.orator_stream_close(st_pa);
         var buf: [1024]i16 = undefined;
@@ -267,15 +271,18 @@ test "streaming trims trailing silence, flows across single line wraps, and infl
         while (engine.orator_stream_next(st_in, &buf, buf.len, &got) == engine.ORATOR_OK) len_in += got;
         var len_wr: usize = 0;
         while (engine.orator_stream_next(st_wr, &buf, buf.len, &got) == engine.ORATOR_OK) len_wr += got;
+        var len_sn: usize = 0;
+        while (engine.orator_stream_next(st_sn, &buf, buf.len, &got) == engine.ORATOR_OK) len_sn += got;
         var len_pa: usize = 0;
         while (engine.orator_stream_next(st_pa, &buf, buf.len, &got) == engine.ORATOR_OK) len_pa += got;
         // Single-newline wrapped text should match inline text within 100 ms (2400 samples)
         const diff = if (len_wr > len_in) len_wr - len_in else len_in - len_wr;
         try std.testing.expect(diff < 2400);
-        try std.testing.expect(len_pa > 12000);
+        // Blank-line paragraph break inserts a real pause compared to single newline
+        try std.testing.expect(len_pa > len_sn + 1800);
     }
 
-    // 3. Questions inflect upward compared to matching statements (both plain and spoken-punctuation)
+    // 3. Questions inflect upward compared to matching statements (both one-shot and streaming)
     const pairs = [_][2][:0]const u8{
         .{ "Are you sure.", "Are you sure?" },
         .{ "What is that.", "What is that?" },
@@ -286,8 +293,18 @@ test "streaming trims trailing silence, flows across single line wraps, and infl
         defer engine.freePcmZig(stmt);
         const ques = try engine.synthesizeZig(e, pair[1], p1);
         defer engine.freePcmZig(ques);
-        const f0_stmt = estimateTailF0(stmt);
-        const f0_ques = estimateTailF0(ques);
-        try std.testing.expect(f0_ques > f0_stmt + 20.0);
+        try std.testing.expect(estimateTailF0(ques) > estimateTailF0(stmt) + 20.0);
+
+        var st_q: ?*Stream = null;
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, pair[1].ptr, &p1, &st_q));
+        defer engine.orator_stream_close(st_q);
+        var buf: [1024]i16 = undefined;
+        var got: usize = 0;
+        var streamed_q: std.ArrayList(i16) = .empty;
+        defer streamed_q.deinit(std.testing.allocator);
+        while (engine.orator_stream_next(st_q, &buf, buf.len, &got) == engine.ORATOR_OK) {
+            try streamed_q.appendSlice(std.testing.allocator, buf[0..got]);
+        }
+        try std.testing.expect(estimateTailF0(streamed_q.items) > estimateTailF0(stmt) + 20.0);
     }
 }

@@ -2109,7 +2109,7 @@ fn applyQuestionIntonation(
             }
             const measured_f0 = if (cnt_f0 > 0) sum_f0 / fl(cnt_f0) else 130.0 * pitch;
             const anchor_f0 = @max(measured_f0, 125.0 * pitch);
-            const target_f0 = bound(anchor_f0 * 1.42, 110.0, 270.0);
+            const target_f0 = bound(anchor_f0 * 1.42, bound(110.0 * pitch, 65.0, 220.0), 270.0);
             const span = v_end - rise_start;
             for (rise_start .. v_end + 1) |t| {
                 const u = if (span > 0) fl(t - rise_start) / fl(span) else 1.0;
@@ -2122,12 +2122,17 @@ fn applyQuestionIntonation(
             }
             const hold_end = @min(T, bnd_frame + 2);
             for (v_end + 1 .. hold_end) |t| {
-                f_in[t * 67 + 65] = target_f0;
-                fn_buf[t * 67 + 65] = (target_f0 - 120.0) / 50.0;
+                const nf0 = bound(@max(f_in[t * 67 + 65], target_f0), 60.0, 280.0);
+                f_in[t * 67 + 65] = nf0;
+                fn_buf[t * 67 + 65] = (nf0 - 120.0) / 50.0;
             }
         }
         seg_start_f = @min(T, bnd_frame + 1);
     }
+}
+
+fn sentenceGapSamples(rate: f32) usize {
+    return @max(120, @as(usize, @intFromFloat(@round(840.0 / @max(rate, 0.5)))));
 }
 
 // ============================================================================
@@ -2774,11 +2779,11 @@ pub const Stream = struct {
             };
             const hop_marks = hop_marks_list.items;
             const n_m = hop_marks.len;
-            if (y_timed.len == 0) continue;
+            if (y_timed.len == 0 and !is_last_hop) continue;
 
             // Trim leading silence only before clause audio begins (keep 240-sample frame alignment with one-shot)
             var trim_l: usize = 0;
-            if (!s.started_clause_audio) {
+            if (!s.started_clause_audio and y_timed.len > 0) {
                 const align_off: usize = if (t0 == 0 or s.plan.wsola_factor > 1.01 or y_timed.len < 360) 0 else 120;
                 const nf_t = (y_timed.len - align_off) / 240;
                 var first_a: usize = nf_t;
@@ -2821,15 +2826,11 @@ pub const Stream = struct {
             }
             if (!is_last_hop and out_slice.len == 0 and !s.has_lim_tail) continue;
 
-            // Smooth 4 ms fade-in on very first audio of clause, 4 ms fade-out on final hop
+            // Smooth 4 ms fade-in on very first audio of clause
             if (!s.started_clause_audio and out_slice.len > 0) {
                 const fade = @min(96, out_slice.len);
                 for (0..fade) |i| out_slice[i] *= fl(i) / fl(fade);
                 s.started_clause_audio = true;
-            }
-            if (is_last_hop and out_slice.len > 0) {
-                const fade = @min(96, out_slice.len);
-                for (0..fade) |i| out_slice[out_slice.len - 1 - i] *= fl(i) / fl(fade);
             }
 
             // Apply calibrated -16 LUFS gain + seamless cross-hop 5 ms lookahead limiter!
@@ -2841,6 +2842,11 @@ pub const Stream = struct {
             const lim_in = try a.alloc(f32, prefix_len + out_slice.len);
             if (had_tail) @memcpy(lim_in[0..120], &s.lim_tail);
             @memcpy(lim_in[prefix_len..], out_slice);
+            // Smooth 4 ms fade-out on the actual final audio of the clause (including flushed lim_tail)
+            if (is_last_hop and lim_in.len > 0) {
+                const fade = @min(96, lim_in.len);
+                for (0..fade) |i| lim_in[lim_in.len - 1 - i] *= fl(i) / fl(fade);
+            }
 
             const env = try a.alloc(f32, lim_in.len);
             const att_b: f32 = 0.975;
@@ -2872,13 +2878,15 @@ pub const Stream = struct {
 
             const cur_ends_sent = s.chunk_idx > 0 and s.chunks[s.chunk_idx - 1].ends_sentence;
             const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len and cur_ends_sent)
-                @max(120, @as(usize, @intFromFloat(@round(840.0 / @max(s.params.rate, 0.5)))))
+                sentenceGapSamples(s.params.rate)
             else
                 0;
-            if (emit_len + gap_s == 0) continue;
-            const pcm16 = try heap.alloc(i16, emit_len + gap_s);
+            const mark_pad: usize = if (emit_len + gap_s == 0 and s.indexed and n_m > 0) 1 else 0;
+            const total_len = emit_len + gap_s + mark_pad;
+            if (total_len == 0) continue;
+            const pcm16 = try heap.alloc(i16, total_len);
             for (lim_in[0..emit_len], 0..) |v, i| pcm16[i] = @intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0));
-            if (gap_s > 0) @memset(pcm16[emit_len..], 0);
+            if (total_len > emit_len) @memset(pcm16[emit_len..], 0);
             s.cur_pcm = pcm16;
 
             if (s.indexed and n_m > 0) {
@@ -2888,7 +2896,7 @@ pub const Stream = struct {
                     mk[i] = .{
                         .start_byte = m.start_byte,
                         .end_byte = m.end_byte,
-                        .sample_offset = s.total_emitted + @min(emit_len -| 1, adj),
+                        .sample_offset = s.total_emitted + @min(total_len -| 1, adj),
                     };
                 }
                 s.cur_marks = mk;
@@ -3043,15 +3051,16 @@ pub export fn orator_synthesize(
 
     var all: std.ArrayList(i16) = .empty;
     defer all.deinit(heap);
+    const gap_s = sentenceGapSamples(p.rate);
     for (chunks, 0..) |ch, ci| {
         var c_arena = Arena.init(heap);
         defer c_arena.deinit();
         const res = synthesizeClause(e, c_arena.allocator(), slice[ch.start..ch.end], ch.start, .text, 0, p, true) catch return ORATOR_ERR_OOM;
         if (res.pcm.len == 0) continue;
-        all.ensureUnusedCapacity(heap, res.pcm.len + 840) catch return ORATOR_ERR_OOM;
+        all.ensureUnusedCapacity(heap, res.pcm.len + gap_s) catch return ORATOR_ERR_OOM;
         for (res.pcm) |v| all.appendAssumeCapacity(@intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0)));
         if (ci + 1 < chunks.len and ch.ends_sentence) {
-            for (0..840) |_| all.appendAssumeCapacity(0);
+            for (0..gap_s) |_| all.appendAssumeCapacity(0);
         }
     }
     if (all.items.len == 0) return ORATOR_OK;
