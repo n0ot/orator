@@ -107,9 +107,9 @@ test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, a
             try streamed.appendSlice(std.testing.allocator, buf[0..got]);
         }
 
-        // Streamed preserves trailing silence (unlike one-shot trim_r) while staying close in length
-        try std.testing.expect(streamed.items.len >= ref_pcm.len * 9 / 10);
-        try std.testing.expect(streamed.items.len <= ref_pcm.len + 12000);
+        // Streamed trims trailing silence just like one-shot and stays tightly aligned in length
+        try std.testing.expect(streamed.items.len >= ref_pcm.len * 85 / 100);
+        try std.testing.expect(streamed.items.len <= ref_pcm.len + 3600);
 
         // No hard drop straight to exact zero from large amplitude (hop-boundary Hann-0 click)
         var hard_zero_drops: usize = 0;
@@ -164,5 +164,130 @@ test "end-to-end deterministic 24kHz synthesis, voices, streaming, word marks, a
             if (d > max_diff) max_diff = d;
         }
         try std.testing.expect(max_diff < 50); // < 0.0015 amplitude (old mirrored-tail bug was ~12,900; off-by-120 OLA was ~720!)
+    }
+}
+
+fn estimateTailF0(pcm: []const i16) f32 {
+    const win: usize = 240;
+    const nf = pcm.len / win;
+    var best_tail: [8]f32 = undefined;
+    var count: usize = 0;
+    if (nf < 3) return 0.0;
+    for (0 .. nf - 2) |f| {
+        var mean: f64 = 0.0;
+        var pwr: f64 = 0.0;
+        for (0..480) |k| {
+            const v = @as(f64, @floatFromInt(pcm[f * win + k])) / 32768.0;
+            mean += v;
+            pwr += v * v;
+        }
+        mean /= 480.0;
+        if (@sqrt(pwr / 480.0) < 0.025) continue;
+        var ac0: f64 = 0.0;
+        for (0..480) |k| {
+            const d = @as(f64, @floatFromInt(pcm[f * win + k])) / 32768.0 - mean;
+            ac0 += d * d;
+        }
+        if (ac0 < 1e-6) continue;
+        var best_lag: usize = 75;
+        var best_val: f64 = -1e9;
+        for (75..320) |lag| {
+            var acc: f64 = 0.0;
+            for (0 .. 480 - lag) |k| {
+                const a = @as(f64, @floatFromInt(pcm[f * win + k])) / 32768.0 - mean;
+                const b = @as(f64, @floatFromInt(pcm[f * win + k + lag])) / 32768.0 - mean;
+                acc += a * b;
+            }
+            if (acc > best_val) {
+                best_val = acc;
+                best_lag = lag;
+            }
+        }
+        if (best_val / ac0 > 0.55) {
+            const hz: f32 = 24000.0 / @as(f32, @floatFromInt(best_lag));
+            if (count < best_tail.len) {
+                best_tail[count] = hz;
+                count += 1;
+            } else {
+                for (0 .. best_tail.len - 1) |k| best_tail[k] = best_tail[k + 1];
+                best_tail[best_tail.len - 1] = hz;
+            }
+        }
+    }
+    if (count == 0) return 0.0;
+    var sum: f32 = 0.0;
+    for (best_tail[0..count]) |v| sum += v;
+    return sum / @as(f32, @floatFromInt(count));
+}
+
+test "streaming trims trailing silence, flows across single line wraps, and inflects questions upward" {
+    const std = @import("std");
+    const e = try engine.openZig();
+    defer engine.closeZig(e);
+    const p1 = engine.orator_default_params();
+
+    // 1. Streaming single-clause utterance trims trailing dead air to match one-shot length
+    {
+        const text = "left brace";
+        const one = try engine.synthesizeZig(e, text, p1);
+        defer engine.freePcmZig(one);
+        var st: ?*Stream = null;
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, text.ptr, &p1, &st));
+        defer engine.orator_stream_close(st);
+        var buf: [1024]i16 = undefined;
+        var got: usize = 0;
+        var total: usize = 0;
+        while (true) {
+            const rc = engine.orator_stream_next(st, &buf, buf.len, &got);
+            if (rc == engine.ORATOR_EOF) break;
+            try std.testing.expectEqual(engine.ORATOR_OK, rc);
+            total += got;
+        }
+        try std.testing.expect(total <= one.len + 2400);
+        try std.testing.expect(total + 2400 >= one.len);
+    }
+
+    // 2. Single line wraps flow continuously without sentence-pause bloat; blank lines still separate
+    {
+        const inline_text = "foo left brace bar right brace baz";
+        const wrapped_text = "foo\nleft brace\nbar\nright brace\nbaz";
+        const para_text = "foo.\n\nbar.";
+        var st_in: ?*Stream = null;
+        var st_wr: ?*Stream = null;
+        var st_pa: ?*Stream = null;
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, inline_text.ptr, &p1, &st_in));
+        defer engine.orator_stream_close(st_in);
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, wrapped_text.ptr, &p1, &st_wr));
+        defer engine.orator_stream_close(st_wr);
+        try std.testing.expectEqual(engine.ORATOR_OK, engine.orator_stream_start(e, para_text.ptr, &p1, &st_pa));
+        defer engine.orator_stream_close(st_pa);
+        var buf: [1024]i16 = undefined;
+        var got: usize = 0;
+        var len_in: usize = 0;
+        while (engine.orator_stream_next(st_in, &buf, buf.len, &got) == engine.ORATOR_OK) len_in += got;
+        var len_wr: usize = 0;
+        while (engine.orator_stream_next(st_wr, &buf, buf.len, &got) == engine.ORATOR_OK) len_wr += got;
+        var len_pa: usize = 0;
+        while (engine.orator_stream_next(st_pa, &buf, buf.len, &got) == engine.ORATOR_OK) len_pa += got;
+        // Single-newline wrapped text should match inline text within 100 ms (2400 samples)
+        const diff = if (len_wr > len_in) len_wr - len_in else len_in - len_wr;
+        try std.testing.expect(diff < 2400);
+        try std.testing.expect(len_pa > 12000);
+    }
+
+    // 3. Questions inflect upward compared to matching statements (both plain and spoken-punctuation)
+    const pairs = [_][2][:0]const u8{
+        .{ "Are you sure.", "Are you sure?" },
+        .{ "What is that.", "What is that?" },
+        .{ "Are you sure dot. ", "Are you sure question? " },
+    };
+    for (pairs) |pair| {
+        const stmt = try engine.synthesizeZig(e, pair[0], p1);
+        defer engine.freePcmZig(stmt);
+        const ques = try engine.synthesizeZig(e, pair[1], p1);
+        defer engine.freePcmZig(ques);
+        const f0_stmt = estimateTailF0(stmt);
+        const f0_ques = estimateTailF0(ques);
+        try std.testing.expect(f0_ques > f0_stmt + 20.0);
     }
 }

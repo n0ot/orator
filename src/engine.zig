@@ -1705,6 +1705,7 @@ fn synthesizeClause(
     const raw_spans = try a.alloc(Span, 512);
     const ids = try a.alloc(u8, 1536);
     var n: usize = 0;
+    var entry_count: usize = 0;
     var span_count: usize = 0;
 
     switch (mode) {
@@ -1716,6 +1717,7 @@ fn synthesizeClause(
         .text => {
             const size = front_api.index(e.front, input.ptr, input.len, entries.ptr, entries.len, raw_spans.ptr, raw_spans.len, &span_count);
             if (size < 3) return .{ .pcm = &.{}, .marks = &.{} };
+            entry_count = size;
             n = translate(entries[0..size], ids, offsets);
             if (n < 3) return .{ .pcm = &.{}, .marks = &.{} };
             for (raw_spans[0..span_count]) |*m| {
@@ -1838,6 +1840,9 @@ fn synthesizeClause(
         const en_g = bound((lv + 4.8) / 1.8, 0.0, 1.0);
         const v_res = bound((low_e - high_e - 1.1) / 0.9, 0.0, 1.0) * en_g;
         v_b[i] = @max(v_raw, 0.95 * v_res);
+    }
+    if (mode == .text and entry_count > 0) {
+        applyQuestionIntonation(entries[0..entry_count], offsets, times, f_in, fn_buf, v_b, T, r_neural, params.pitch);
     }
     for (0..T) |i| {
         const im1 = i -| 1;
@@ -2036,6 +2041,95 @@ fn synthesizeClause(
     return .{ .pcm = out_pcm, .marks = marks };
 }
 
+fn applyQuestionIntonation(
+    entries: []const Entry,
+    offsets: []const usize,
+    times: []const usize,
+    f_in: []f32,
+    fn_buf: []f32,
+    v_b: []const f32,
+    T: usize,
+    r_neural: f32,
+    pitch: f32,
+) void {
+    if (T == 0) return;
+    const rise_len: usize = @intFromFloat(@round(bound(22.0 / @max(r_neural, 0.5), 10.0, 28.0)));
+    var seg_start_f: usize = 0;
+
+    for (entries, 0..) |entry, ei| {
+        if (entry.phone != 44 and entry.phone != 0) continue;
+        const tok_idx = offsets[ei];
+        const bnd_frame = @min(T, @as(usize, @intFromFloat(@round(fl(times[tok_idx]) * 2.5))));
+        if (entry.phone == 0) {
+            seg_start_f = @min(T, bnd_frame + 1);
+            continue;
+        }
+
+        // Locate the last audibly voiced frame before this question boundary
+        // so words ending in unvoiced consonants (e.g. "that?") or breathy tails
+        // reach their pitch peak on the audible vowel/sonorant.
+        var v_end: usize = bnd_frame;
+        var found_voiced = false;
+        while (v_end > seg_start_f) {
+            v_end -= 1;
+            if (v_b[v_end] > 0.50 and f_in[v_end * 67 + 64] > -3.6) {
+                found_voiced = true;
+                break;
+            }
+        }
+        if (!found_voiced) {
+            v_end = bnd_frame;
+            while (v_end > seg_start_f) {
+                v_end -= 1;
+                if (v_b[v_end] > 0.35 and f_in[v_end * 67 + 64] > -4.8) {
+                    found_voiced = true;
+                    break;
+                }
+            }
+        }
+        if (found_voiced) {
+            const rise_start = @max(seg_start_f, v_end -| rise_len);
+            // Measure baseline voiced F0 in this clause before any final fall.
+            var sum_f0: f32 = 0.0;
+            var cnt_f0: usize = 0;
+            const base_end = if (v_end > seg_start_f + 8) v_end - 8 else v_end + 1;
+            for (seg_start_f..base_end) |t| {
+                if (v_b[t] > 0.45 and f_in[t * 67 + 64] > -4.2) {
+                    sum_f0 += f_in[t * 67 + 65];
+                    cnt_f0 += 1;
+                }
+            }
+            if (cnt_f0 == 0) {
+                for (seg_start_f .. v_end + 1) |t| {
+                    if (v_b[t] > 0.35 and f_in[t * 67 + 64] > -4.8) {
+                        sum_f0 += f_in[t * 67 + 65];
+                        cnt_f0 += 1;
+                    }
+                }
+            }
+            const measured_f0 = if (cnt_f0 > 0) sum_f0 / fl(cnt_f0) else 130.0 * pitch;
+            const anchor_f0 = @max(measured_f0, 125.0 * pitch);
+            const target_f0 = bound(anchor_f0 * 1.42, 110.0, 270.0);
+            const span = v_end - rise_start;
+            for (rise_start .. v_end + 1) |t| {
+                const u = if (span > 0) fl(t - rise_start) / fl(span) else 1.0;
+                const s = u * (0.4 + 0.6 * u);
+                const cur = f_in[t * 67 + 65];
+                const lifted = cur * (1.0 - s) + target_f0 * s;
+                const nf0 = bound(@max(cur, lifted), 60.0, 280.0);
+                f_in[t * 67 + 65] = nf0;
+                fn_buf[t * 67 + 65] = (nf0 - 120.0) / 50.0;
+            }
+            const hold_end = @min(T, bnd_frame + 2);
+            for (v_end + 1 .. hold_end) |t| {
+                f_in[t * 67 + 65] = target_f0;
+                fn_buf[t * 67 + 65] = (target_f0 - 120.0) / 50.0;
+            }
+        }
+        seg_start_f = @min(T, bnd_frame + 1);
+    }
+}
+
 // ============================================================================
 // UTF-8 Clause Chunker (supports 64 KiB+ Lector utterances with <10 ms latency!)
 // ============================================================================
@@ -2045,10 +2139,35 @@ const TextChunk = struct {
     ends_sentence: bool,
 };
 
+fn isBlankLineBreak(text: []const u8, nl_pos: usize) bool {
+    var j = nl_pos + 1;
+    while (j < text.len) : (j += 1) {
+        switch (text[j]) {
+            '\n' => return true,
+            ' ', '\t', '\r' => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
+fn endsWithSentenceMark(text: []const u8, start: usize, end: usize) bool {
+    var j = end;
+    while (j > start) {
+        j -= 1;
+        switch (text[j]) {
+            ' ', '\t', '\r', '"', '\'', ')', ']' => {},
+            '.', '!', '?' => return true,
+            else => return false,
+        }
+    }
+    return false;
+}
+
 fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
     var list: std.ArrayList(TextChunk) = .empty;
     var pos: usize = 0;
-    const max_chunk: usize = 400; // Keeps real sentences intact while still streaming eagerly on . ! ? \n
+    const max_chunk: usize = 400; // Keeps real sentences intact while still streaming eagerly on . ! ? \n\n
     while (pos < text.len) {
         while (pos < text.len and (text[pos] == ' ' or text[pos] == '\t' or text[pos] == '\n' or text[pos] == '\r')) pos += 1;
         if (pos >= text.len) break;
@@ -2057,14 +2176,18 @@ fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
         var split: usize = limit;
         var ends_sentence = false;
 
-        // 1. Prefer sentence boundary (. ! ? \n) within [start+12 .. limit]
+        // 1. Prefer sentence boundary (. ! ?) or blank-line paragraph break within [start .. limit].
+        // A single line wrap without sentence-ending punctuation flows as ordinary whitespace.
         var found_sent: ?usize = null;
         var i = start;
         while (i < limit) : (i += 1) {
             const ch = text[i];
             if (ch == '\n') {
-                found_sent = i + 1;
-                break;
+                if (isBlankLineBreak(text, i) or endsWithSentenceMark(text, start, i)) {
+                    found_sent = i + 1;
+                    break;
+                }
+                continue;
             }
             if ((ch == '.' or ch == '!' or ch == '?') and (i + 1 == text.len or text[i + 1] == ' ' or text[i + 1] == '\n' or text[i + 1] == '\r' or text[i + 1] == '"' or text[i + 1] == '\'')) {
                 if (i + 1 - start >= 12) {
@@ -2085,8 +2208,8 @@ fn splitIntoClauses(a: Alloc, text: []const u8) ![]TextChunk {
             var k = start;
             while (k < limit) : (k += 1) {
                 const ch = text[k];
-                if ((ch == ',' or ch == ';' or ch == ':') and k + 1 < text.len and text[k + 1] == ' ') best_clause = k + 1;
-                if (ch == ' ' or ch == '\t') best_space = k;
+                if ((ch == ',' or ch == ';' or ch == ':') and k + 1 < text.len and (text[k + 1] == ' ' or text[k + 1] == '\n' or text[k + 1] == '\r')) best_clause = k + 1;
+                if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') best_space = k;
             }
             if (best_clause) |bc| {
                 split = bc;
@@ -2206,7 +2329,17 @@ fn planClause(e: *const Engine, input: []const u8, base_byte_offset: usize, para
         dst[66] = bound(src[66], 0.0, 1.0);
     }
 
-    const T: usize = @max(4, @as(usize, @intFromFloat(@round(fl(n_tok_frames) * 2.5))));
+    const T_full: usize = @max(4, @as(usize, @intFromFloat(@round(fl(n_tok_frames) * 2.5))));
+    const scale_t = fl(n125) / fl(T_full);
+    // Trim dead trailing EOS silence before vocoding while preserving 140 ms of
+    // natural release headroom so ConvNeXt interior frames match one-shot synthesis.
+    var last_125: usize = 0;
+    for (0..n125) |i| {
+        if (f125[i * 67 + 64] > -5.5 or f125[i * 67 + 66] > 0.12) last_125 = i + 1;
+    }
+    const end_125: usize = if (last_125 > 0) @min(n125, last_125 + 18) else n125;
+    const T: usize = @max(4, @min(T_full, @as(usize, @intFromFloat(@ceil(fl(end_125) / scale_t)))));
+
     const f_in = try heap.alloc(f32, T * 67);
     errdefer heap.free(f_in);
     const fn_buf = try heap.alloc(f32, T * 67);
@@ -2218,7 +2351,6 @@ fn planClause(e: *const Engine, input: []const u8, base_byte_offset: usize, para
     const marks = try heap.alloc(OratorPlaybackMark, span_count);
     errdefer heap.free(marks);
 
-    const scale_t = fl(n125) / fl(T);
     for (0..T) |i| {
         const pos = bound((fl(i) + 0.5) * scale_t - 0.5, 0.0, fl(n125 - 1));
         const j0: usize = @intFromFloat(@floor(pos));
@@ -2247,6 +2379,7 @@ fn planClause(e: *const Engine, input: []const u8, base_byte_offset: usize, para
         const v_res = bound((low_e - high_e - 1.1) / 0.9, 0.0, 1.0) * en_g;
         v_b[i] = @max(v_raw, 0.95 * v_res);
     }
+    applyQuestionIntonation(entries[0..size], offsets, times, f_in, fn_buf, v_b, T, r_neural, params.pitch);
     for (0..T) |i| {
         const im1 = i -| 1;
         const ip1 = @min(i + 1, T - 1);
@@ -2665,15 +2798,36 @@ pub const Stream = struct {
                 trim_l = align_off + (first_a -| 2) * 240;
             }
             var out_slice = y_timed[trim_l..];
-            if (out_slice.len == 0) continue;
+            // Trim trailing silence on the final hop (matching one-shot synthesis)
+            // so clauses and utterances do not linger in dead air.
+            if (is_last_hop and out_slice.len > 0) {
+                const nf_r = (out_slice.len + 239) / 240;
+                var last_a: usize = 0;
+                for (0..nf_r) |fi| {
+                    const seg_start = fi * 240;
+                    const seg_end = @min(out_slice.len, seg_start + 240);
+                    var pwr: f32 = 0.0;
+                    for (out_slice[seg_start..seg_end]) |v| pwr += v * v;
+                    if (pwr > fl(seg_end - seg_start) * 1e-6) last_a = fi + 1;
+                }
+                if (last_a > 0) {
+                    const tail_frames: usize = if (s.plan.wsola_factor > 1.01) 3 else 5;
+                    out_slice = out_slice[0..@min(out_slice.len, (last_a + tail_frames) * 240)];
+                } else if (s.started_clause_audio) {
+                    out_slice = out_slice[0..0];
+                } else {
+                    continue;
+                }
+            }
+            if (!is_last_hop and out_slice.len == 0 and !s.has_lim_tail) continue;
 
             // Smooth 4 ms fade-in on very first audio of clause, 4 ms fade-out on final hop
-            if (!s.started_clause_audio) {
+            if (!s.started_clause_audio and out_slice.len > 0) {
                 const fade = @min(96, out_slice.len);
                 for (0..fade) |i| out_slice[i] *= fl(i) / fl(fade);
                 s.started_clause_audio = true;
             }
-            if (is_last_hop) {
+            if (is_last_hop and out_slice.len > 0) {
                 const fade = @min(96, out_slice.len);
                 for (0..fade) |i| out_slice[out_slice.len - 1 - i] *= fl(i) / fl(fade);
             }
@@ -2717,7 +2871,11 @@ pub const Stream = struct {
             s.limiter_fw = fw;
 
             const cur_ends_sent = s.chunk_idx > 0 and s.chunks[s.chunk_idx - 1].ends_sentence;
-            const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len and cur_ends_sent) 840 else 0;
+            const gap_s: usize = if (is_last_hop and s.chunk_idx < s.chunks.len and cur_ends_sent)
+                @max(120, @as(usize, @intFromFloat(@round(840.0 / @max(s.params.rate, 0.5)))))
+            else
+                0;
+            if (emit_len + gap_s == 0) continue;
             const pcm16 = try heap.alloc(i16, emit_len + gap_s);
             for (lim_in[0..emit_len], 0..) |v, i| pcm16[i] = @intFromFloat(@round(bound(v, -1.0, 1.0) * 32767.0));
             if (gap_s > 0) @memset(pcm16[emit_len..], 0);
