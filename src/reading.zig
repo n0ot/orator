@@ -105,13 +105,23 @@ pub fn yearContext(before: []const u8, after: []const u8) bool {
         if (next.next()) |n2| if (isFourDigitYear(n2)) return true;
     }
     if (after.len >= 5 and after[0] == '-' and isFourDigitYear(after[1..5]) and (after.len == 5 or !std.ascii.isAlphanumeric(after[5]))) return true;
-    if (among(p, "in since until during from by year circa between through around after before copyright of early mid late spring summer fall autumn winter")) return true;
+    if (among(p, "in since until during from by year circa between through around after before copyright early mid late spring summer fall autumn winter")) return true;
+    if (std.ascii.eqlIgnoreCase(p, "of")) {
+        const before_of = previous(&prev);
+        if (among(before_of, "as end start beginning middle rest first second third fourth quarter half spring summer fall autumn winter class election edition version act treaty war revolution crisis crash census olympics council synod constitution decree encyclical letter catechesis catechism code law statute year years month months day days week weeks january february march april may june july august september october november december")) return true;
+    }
     if (std.ascii.eqlIgnoreCase(p, "to") and isFourDigitYear(previous(&prev))) return true;
     if (before.len >= 5 and before[before.len - 1] == '-' and isFourDigitYear(before[before.len - 5 .. before.len - 1])) return true;
     const trimmed_before = std.mem.trimEnd(u8, before, " \t");
     const trimmed_after = std.mem.trimStart(u8, after, " \t");
     if (trimmed_before.len > 0 and trimmed_before[trimmed_before.len - 1] == '(' and
-        trimmed_after.len > 0 and trimmed_after[0] == ')') return true;
+        trimmed_after.len > 0 and trimmed_after[0] == ')')
+    {
+        var before_paren = trimmed_before[0 .. trimmed_before.len - 1];
+        const bp = previous(&before_paren);
+        if (!among(bp, "port line error code id pid uid gid http status exit errno size len length count offset index address addr base hex tcp udp"))
+            return true;
+    }
     if (monthId(p) != null) return true;
     if (p.len > 2 and among(p[p.len - 2 ..], "st nd rd th") and std.ascii.isDigit(p[0])) return monthId(previous(&prev)) != null;
     if (std.fmt.parseInt(u8, p, 10)) |_| {
@@ -120,6 +130,7 @@ pub fn yearContext(before: []const u8, after: []const u8) bool {
     return false;
 }
 pub fn bibleBook(word: []const u8) ?[]const u8 {
+    if (word.len < 2 or !std.ascii.isUpper(word[0])) return null;
     const pairs = .{
         .{ "gen", "genesis" },             .{ "ex", "exodus" },              .{ "exod", "exodus" },
         .{ "lev", "leviticus" },           .{ "num", "numbers" },            .{ "deut", "deuteronomy" },
@@ -156,12 +167,39 @@ pub fn startsWithChapterVerse(after: []const u8) bool {
     return std.ascii.isDigit(rest[i + 1]);
 }
 
+fn isBoundedRomanToken(tok: []const u8) bool {
+    const valid = [_][]const u8{
+        "I",     "II",     "III",    "IV",     "V",      "VI",     "VII",    "VIII",   "IX",     "X",
+        "XI",    "XII",    "XIII",   "XIV",    "XV",     "XVI",    "XVII",   "XVIII",  "XIX",    "XX",
+        "XXI",   "XXII",   "XXIII",  "XXIV",   "XXV",    "XXVI",   "XXVII",  "XXVIII", "XXIX",   "XXX",
+    };
+    for (valid) |v| if (std.mem.eql(u8, tok, v)) return true;
+    return false;
+}
+
 pub fn structuralAbbrev(word: []const u8, after_dot: []const u8) ?[]const u8 {
+    if (word.len == 0) return null;
     const rest = std.mem.trimStart(u8, after_dot, " \t");
     if (rest.len == 0) return null;
-    const followed_by_num = std.ascii.isDigit(rest[0]) or
-        (std.ascii.eqlIgnoreCase(word, "suppl") and (rest[0] == 'Q' or rest[0] == 'q')) or
-        (rest[0] == 'I' or rest[0] == 'V' or rest[0] == 'X');
+    var followed_by_num = std.ascii.isDigit(rest[0]) or
+        (std.ascii.eqlIgnoreCase(word, "suppl") and (rest[0] == 'Q' or rest[0] == 'q') and (rest.len == 1 or rest[1] == '.' or rest[1] == ' '));
+    if (!followed_by_num and (rest[0] == 'I' or rest[0] == 'V' or rest[0] == 'X')) {
+        var k: usize = 0;
+        while (k < rest.len and std.ascii.isAlphanumeric(rest[k])) : (k += 1) {}
+        const tok = rest[0..k];
+        if (isBoundedRomanToken(tok)) {
+            if (tok.len >= 2) {
+                followed_by_num = true;
+            } else {
+                // Single-letter Roman numeral (I, V, X): reject plain lowercase sentence endings
+                // like "She said no. I agreed." or "Do what you can. I will help."
+                const ambiguous_plain = !std.ascii.isUpper(word[0]) and among(word, "no can art par fig");
+                const tail = std.mem.trimStart(u8, rest[k..], " \t");
+                const starts_clause = tail.len > 0 and std.ascii.isLower(tail[0]);
+                if (!ambiguous_plain and !starts_clause) followed_by_num = true;
+            }
+        }
+    }
     if (!followed_by_num) return null;
     const pairs = .{
         .{ "q", "question" },      .{ "qq", "questions" },   .{ "art", "article" },
@@ -323,14 +361,27 @@ test "American and ISO dates reject impossible dates and preserve the next token
     try expect(yearContext("", " was a great year."));
     try expect(!yearContext("I have ", " pens."));
     try expect(yearContext("(", ")"));
+    try expect(!yearContext("port (", ")"));
+    try expect(!yearContext("a total of ", " bytes."));
+    try expect(yearContext("as of ", "."));
+    try expect(yearContext("spring of ", "."));
     try expect(yearContext("", "-1992"));
     try expect(yearContext("1922-", "."));
     try expect(startsWithChapterVerse(" 5:3-12"));
     try expect(!startsWithChapterVerse(" Everest"));
     try std.testing.expectEqualStrings("matthew", bibleBook("Mt").?);
+    try expect(bibleBook("is") == null);
+    try expect(bibleBook("bar") == null);
     try std.testing.expectEqualStrings("question", structuralAbbrev("Q", " 1").?);
     try std.testing.expectEqualStrings("article", structuralAbbrev("Art", " 2").?);
     try std.testing.expectEqualStrings("objection", structuralAbbrev("Obj", " 1").?);
+    try std.testing.expectEqualStrings("volume", structuralAbbrev("Vol", " II").?);
+    try std.testing.expectEqualStrings("question", structuralAbbrev("Q", " I, Art. 2").?);
+    // Plain sentence endings before "I", "It", or "Very" must not trigger structuralAbbrev.
+    try expect(structuralAbbrev("no", " I agreed.") == null);
+    try expect(structuralAbbrev("can", " I will help.") == null);
+    try expect(structuralAbbrev("art", " It inspires me.") == null);
+    try expect(structuralAbbrev("no", " Very few abstained.") == null);
 }
 
 test "short names and fallback support the whole scalar range" {

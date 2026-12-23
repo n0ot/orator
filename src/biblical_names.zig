@@ -4,7 +4,6 @@
 //! Queried only for capitalized proper nouns so plain English words are unaffected.
 const std = @import("std");
 const front_dict = @import("front_dictionary.zig");
-const ovox = @import("ovox.zig");
 
 const blob = @embedFile("biblical_names.bin");
 
@@ -15,12 +14,12 @@ const phone_names = [_][]const u8{
     "T",  "TH", "UH", "UW", "V",  "W",  "Y",  "Z",  "ZH",
 };
 
-fn dictionary() ?front_dict.Dictionary {
-    return front_dict.Dictionary.init(blob) catch null;
-}
+const dict: front_dict.Dictionary = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk front_dict.Dictionary.init(blob) catch @compileError("invalid biblical_names.bin");
+};
 
 pub fn lookup(word_lower: []const u8) ?[]const u8 {
-    const dict = dictionary() orelse return null;
     return dict.lookup(word_lower);
 }
 

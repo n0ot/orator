@@ -656,14 +656,14 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 const tail_len: usize = if (has_pos_s) 2 else 1;
                 if (dlen == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) break :blk tail_len;
                 if (dlen == 2 and text[i - 1] == '0' and text[start] >= '2' and text[start] <= '9') break :blk tail_len;
-                if (has_pos_s or (has_s and start > 0 and text[start - 1] == '-')) break :blk tail_len;
+                if (has_pos_s or (has_s and start >= 2 and text[start - 1] == '-' and std.ascii.isAlphabetic(text[start - 2]))) break :blk tail_len;
                 break :blk 0;
             };
             if (!ordinal and pref.digits) {
                 try appendGroupedDigits(allocator, voice, &out, text[start..end], words_in_phrase == 0);
                 i = end;
             } else if (decade_tail > 0) {
-                if (i - start == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) {
+                if (pref.years and i - start == 4 and text[i - 1] == '0' and (text[start] == '1' or (text[start] == '2' and text[start + 1] == '0'))) {
                     try appendYear(allocator, voice, &out, try std.fmt.parseInt(u16, text[start..i], 10), words_in_phrase == 0);
                 } else {
                     try appendNumberPhonemes(allocator, voice, &out, text[start..i], words_in_phrase == 0);
@@ -671,7 +671,10 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 if (out.items.len > num_start_phone)
                     try appendInflectedEnding(allocator, voice, &out, num_start_phone, "s", "Z", false);
                 i += decade_tail;
-            } else if (!ordinal and pref.years and (boundary or (start > 0 and text[start - 1] == '-')) and i == end and i - start <= 4 and (i == text.len or !std.ascii.isAlphanumeric(text[i])) and reading.yearContext(text[0..start], text[i..])) {
+            } else if (!ordinal and pref.years and (boundary or (start > 0 and text[start - 1] == '-')) and i == end and i - start == 4 and (i == text.len or !std.ascii.isAlphanumeric(text[i])) and reading.yearContext(text[0..start], text[i..]) and blk: {
+                const yr = std.fmt.parseInt(u16, text[start..i], 10) catch break :blk false;
+                break :blk yr >= 1000 and yr <= 2199;
+            }) {
                 try appendYear(allocator, voice, &out, try std.fmt.parseInt(u16, text[start..i], 10), words_in_phrase == 0);
             } else if (end > i or ordinal) {
                 try appendInteger(allocator, voice, &out, text[start..end], words_in_phrase == 0, ordinal);
@@ -729,7 +732,7 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 prev_word_len = 0;
                 continue;
             }
-            // Prefix "re-" / "reMarkable" is R IY1, not the musical note "re" (R EY1).
+            // Prefix "re-" / "reIndex" is R IY1, not the musical note "re" (R EY1).
             if (std.mem.eql(u8, typed_word, "re") and i < text.len and
                 ((text[i] == '-' and i + 1 < text.len and std.ascii.isAlphabetic(text[i + 1])) or std.ascii.isUpper(text[i])))
             {
@@ -738,10 +741,10 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 prev_word_len = 0;
                 continue;
             }
-            // Two-letter filename/domain extensions after dot (.sh, .ai, .io, .rs, .py, .js, .ts, .db, .gz)
-            if (start > 0 and text[start - 1] == '.' and typed_word.len == 2 and
+            // Two-letter filename/domain extensions after a single dot (.sh, .ai, .io, .rs, .py, .js, .ts, .db, .gz)
+            if (start > 0 and text[start - 1] == '.' and !(start >= 2 and text[start - 2] == '.') and typed_word.len == 2 and
                 (i == text.len or !std.ascii.isAlphanumeric(text[i])) and
-                wordAmong(typed_word, &.{ "sh", "ai", "io", "rs", "py", "js", "ts", "db", "gz", "go", "rb", "pl", "md", "so", "xz" }))
+                wordAmong(typed_word, &.{ "sh", "ai", "io", "rs", "py", "js", "ts", "db", "gz", "rb", "pl", "md", "so", "xz" }))
             {
                 for (typed_word, 0..) |ch, k| {
                     if (letterPronunciation(ch)) |pron|
@@ -751,18 +754,19 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                 prev_word_len = 0;
                 continue;
             }
-            const bible_book = if (voice.reading.abbreviations and reading.startsWithChapterVerse(text[i..]))
-                reading.bibleBook(typed_word)
+            const bible_book = if (voice.reading.abbreviations and reading.startsWithChapterVerse(text[i..]) and
+                (!std.mem.eql(u8, raw_word, "Is") or isIsaiahCitationContext(text[0..start], i < text.len and text[i] == '.')))
+                reading.bibleBook(raw_word)
             else
                 null;
             if (bible_book != null and i < text.len and text[i] == '.') i += 1;
             const struct_abbrev = if (bible_book == null and voice.reading.abbreviations and i < text.len and text[i] == '.')
-                reading.structuralAbbrev(typed_word, text[i + 1 ..])
+                reading.structuralAbbrev(raw_word, text[i + 1 ..])
             else
                 null;
             if (struct_abbrev != null) i += 1;
             const bare_month = if (bible_book == null and struct_abbrev == null and voice.reading.dates)
-                bareMonthOrWeekday(typed_word, text[0..start], text[i..])
+                bareMonthOrWeekday(raw_word, typed_word, text[0..start], text[i..])
             else
                 null;
             const month_title = if (bible_book == null and struct_abbrev == null and bare_month == null and voice.reading.dates and reading.monthId(typed_word) != null) titleAtPeriod(text, i) else null;
@@ -787,6 +791,7 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
 
             // Some initialisms also have lowercase dictionary pronunciations.
             if (consonant_initialism or (w_lower.len == len and (all_upper or initialism_stem != null) and
+                !isPronounceableAcronym(raw_word[0..spelled.len]) and
                 (isAlwaysInitialism(raw_word[0..spelled.len], text[i..]) or isLabelInitialism(raw_word[0..spelled.len], text[0..start], text[i..]) or lookupVoiceDict(voice, spelled) == null)))
             {
                 var letter_start = out.items.len;
@@ -817,14 +822,21 @@ fn parseText(allocator: std.mem.Allocator, voice: *const ovox.Voice, text: []con
                     else
                         null;
                 } else null;
+                const inflected_pron = if (pronounced == null and !in_identifier and !joins_identifier and w_lower.len == len and !all_upper)
+                    homograph.predictInflected(w_lower, text[0..start], text[i..])
+                else
+                    null;
+                const bible_book_enc = if (pronounced == null and inflected_pron == null and bible_book != null)
+                    biblical_names.lookup(w_lower)
+                else
+                    null;
                 if (pronounced) |pron| {
                     try appendPronString(allocator, voice, &out, pron, words_in_phrase == 0);
-                } else if (!in_identifier and !joins_identifier and w_lower.len == len and !all_upper and homograph.predictInflected(w_lower, text[0..start], text[i..]) != null) {
-                    const infl = homograph.predictInflected(w_lower, text[0..start], text[i..]).?;
+                } else if (inflected_pron) |infl| {
                     try appendPronString(allocator, voice, &out, infl.stem, words_in_phrase == 0);
                     if (out.items.len > first_word_phone)
                         try appendInflectedEnding(allocator, voice, &out, first_word_phone, infl.suffix, "Z", false);
-                } else if (bible_book != null and biblical_names.lookup(w_lower) != null and try appendBiblicalEncoded(allocator, voice, &out, biblical_names.lookup(w_lower).?, words_in_phrase == 0)) {
+                } else if (bible_book_enc != null and try appendBiblicalEncoded(allocator, voice, &out, bible_book_enc.?, words_in_phrase == 0)) {
                     // Expanded Bible book abbreviation resolved via biblical_names.bin (e.g. Sir -> Sirach)
                 } else if (!in_identifier and !joins_identifier and w_lower.len == len and try appendBiblicalProper(allocator, voice, &out, raw_word, w_lower, words_in_phrase == 0)) {
                     // Resolved from capitalized biblical/classical proper-name table
@@ -2377,7 +2389,7 @@ fn appendCurrencyAmount(allocator: std.mem.Allocator, voice: *const ovox.Voice, 
     // Monetary scales and sub-cent prices retain all written decimal digits.
     const scale = currencyScaleMatch(text[end..]);
     const has_minor = cur.minor_singular != null;
-    const decimal = !has_minor or digits.len > 2 or (scale != null and digits.len > 0);
+    const decimal = (!has_minor and digits.len > 0) or digits.len > 2 or (scale != null and digits.len > 0);
     const cents: u8 = if (decimal or digits.len == 0) 0 else (digits[0] - '0') * 10 + (if (digits.len == 2) digits[1] - '0' else 0);
     const say_major = grouped_remainder != null or integer.len != 0 or cents == 0;
     if (say_major) {
@@ -2647,6 +2659,51 @@ fn parseRomanValue(raw: []const u8) ?u32 {
     return null;
 }
 
+fn isIsaiahCitationContext(before: []const u8, has_dot: bool) bool {
+    if (has_dot) return true;
+    const tb = std.mem.trimEnd(u8, before, " \t");
+    if (tb.len == 0) return false;
+    const last = tb[tb.len - 1];
+    if (last == '(' or last == '[' or last == ';' or last == ',' or last == ':') return true;
+    if (last == '!' or last == '?' or last == '\n' or last == '\r') return false;
+    if (last == '.') {
+        const w = immediateRawWordBefore(tb);
+        return std.ascii.eqlIgnoreCase(w, "cf");
+    }
+    return true;
+}
+
+fn immediateRawWordBefore(before: []const u8) []const u8 {
+    var s = std.mem.trimEnd(u8, before, " \t");
+    if (s.len > 0 and s[s.len - 1] == '.') s = s[0 .. s.len - 1];
+    if (s.len == 0 or !std.ascii.isAlphabetic(s[s.len - 1])) return "";
+    var k = s.len;
+    while (k > 0 and std.ascii.isAlphabetic(s[k - 1])) k -= 1;
+    return s[k..];
+}
+
+fn followedByPronounIContinuation(after: []const u8) bool {
+    const next = followingWord(after);
+    if (next.len == 0) return false;
+    return wordAmong(next, &.{
+        "am",       "have",     "had",      "will",     "would",    "could",    "should",   "can",
+        "may",      "might",    "must",     "do",       "did",      "don't",    "didn't",   "won't",
+        "can't",    "haven't",  "hadn't",   "wouldn't", "couldn't", "shouldn't", "think",   "thought",
+        "know",     "knew",     "want",     "wanted",   "need",     "needed",   "read",     "wrote",
+        "write",    "took",     "take",     "asked",    "ask",      "saw",      "see",      "went",
+        "go",       "got",      "get",      "made",     "make",     "found",    "find",     "used",
+        "use",      "like",     "liked",    "love",     "loved",    "hope",     "hoped",    "wish",
+        "feel",     "felt",     "believe",  "agree",    "agreed",   "guess",    "suppose",  "remember",
+        "forget",   "forgot",   "hear",     "heard",    "mean",     "meant",    "said",     "say",
+        "told",     "tell",     "gave",     "give",     "tried",    "try",      "built",    "build",
+        "bought",   "buy",      "learned",  "learn",    "met",      "meet",     "left",     "leave",
+        "kept",     "keep",     "held",     "hold",     "sent",     "send",     "spent",    "spend",
+        "started",  "stopped",  "finished", "worked",   "lived",    "played",   "watched",  "checked",
+        "just",     "also",     "never",    "always",   "still",    "really",   "already",  "only",
+        "even",     "often",    "usually",  "almost",   "barely",   "actually",
+    });
+}
+
 fn parseRomanInContext(raw: []const u8, prev_word: []const u8, before: []const u8, after: []const u8) ?RomanMatch {
     const val = parseRomanValue(raw) orelse return null;
     const regnal_names = &.{
@@ -2662,8 +2719,39 @@ fn parseRomanInContext(raw: []const u8, prev_word: []const u8, before: []const u
         "objection", "appendix", "table", "figure", "phase", "stage", "tier", "type",
         "class", "grade", "level", "mark", "apollo", "voyager", "world",
     };
-    if (wordAmong(prev_word, regnal_names)) return .{ .value = val, .regnal = true };
-    if (wordAmong(prev_word, structural_names)) return .{ .value = val, .regnal = false };
+    const imm_prev = immediateRawWordBefore(before);
+    const has_imm_prev = imm_prev.len > 0;
+    const imm_prev_cap = has_imm_prev and std.ascii.isUpper(imm_prev[0]);
+    const trimmed_after = std.mem.trimStart(u8, after, " \t");
+    const after_punct_or_end = trimmed_after.len == 0 or
+        std.mem.indexOfScalar(u8, ",.;:)]-('\"", trimmed_after[0]) != null;
+    const hyphen_roman_after = after.len >= 2 and after[0] == '-' and parseRomanValue(blk: {
+        var k: usize = 1;
+        while (k < after.len and std.ascii.isUpper(after[k])) k += 1;
+        break :blk after[1..k];
+    }) != null;
+    if (has_imm_prev and wordAmong(prev_word, regnal_names)) {
+        if (raw.len >= 2) return .{ .value = val, .regnal = true };
+        // Single-letter regnal "I" (e.g. "John Paul I", "Pope Leo I", "Henry I of England"):
+        // never rewrite ordinary English pronoun "I" ("Tell John I said hi").
+        if (imm_prev_cap and !followedByPronounIContinuation(after)) {
+            var before_imm = std.mem.trimEnd(u8, before, " \t");
+            if (before_imm.len > 0 and before_imm[before_imm.len - 1] == '.') before_imm = before_imm[0 .. before_imm.len - 1];
+            before_imm = before_imm[0 .. before_imm.len - imm_prev.len];
+            const prev2 = takePrecedingWord(&before_imm);
+            const has_title_prev2 = wordAmong(prev2, &.{ "pope", "king", "queen", "emperor", "tsar", "czar", "duke", "prince", "saint", "st", "john", "paul", "leo", "pius", "benedict", "gregory", "charles", "henry", "louis", "edward", "george", "elizabeth", "william", "richard", "philip", "james", "frederick", "ferdinand", "alexander", "nicholas", "constantine" });
+            const next_w = followingWord(after);
+            if (has_title_prev2 or after_punct_or_end or std.ascii.eqlIgnoreCase(next_w, "of"))
+                return .{ .value = val, .regnal = true };
+        }
+    }
+    if (has_imm_prev and wordAmong(prev_word, structural_names)) {
+        if (raw.len >= 2 or hyphen_roman_after) return .{ .value = val, .regnal = false };
+        // Single-letter structural "I" (e.g. "Book I of", "Part I, Q. 2", "World War I"):
+        // never rewrite relative-clause pronoun "I" ("The book I read", "The class I took").
+        if (!followedByPronounIContinuation(after) and (imm_prev_cap or after_punct_or_end))
+            return .{ .value = val, .regnal = false };
+    }
     // Hyphenated Roman pair (e.g. Part I-II, Part II-II)
     const trimmed_before = std.mem.trimEnd(u8, before, " \t");
     if (trimmed_before.len >= 2 and trimmed_before[trimmed_before.len - 1] == '-') {
@@ -2672,29 +2760,37 @@ fn parseRomanInContext(raw: []const u8, prev_word: []const u8, before: []const u
         if (parseRomanValue(trimmed_before[k .. trimmed_before.len - 1]) != null)
             return .{ .value = val, .regnal = false };
     }
-    if (after.len >= 2 and after[0] == '-' and parseRomanValue(blk: {
-        var k: usize = 1;
-        while (k < after.len and std.ascii.isUpper(after[k])) k += 1;
-        break :blk after[1..k];
-    }) != null) return .{ .value = val, .regnal = false };
-    // Multi-letter Roman numerals II..XXX are unambiguous except single I, V, X.
+    if (hyphen_roman_after) return .{ .value = val, .regnal = false };
+    // Multi-letter Roman numerals II..XXX are unambiguous except medical "IV" and bare "XX"/"XXX".
     if (raw.len >= 2) {
         if (after.len > 0 and (std.ascii.isAlphanumeric(after[0]) or after[0] == '_')) return null;
         if (before.len > 0 and (std.ascii.isAlphanumeric(before[before.len - 1]) or before[before.len - 1] == '_')) return null;
+        if (std.mem.eql(u8, raw, "XX") or std.mem.eql(u8, raw, "XXX")) return null;
+        if (std.mem.eql(u8, raw, "IV")) {
+            const next_w = followingWord(after);
+            if (std.ascii.eqlIgnoreCase(imm_prev, "an") or wordAmong(next_w, &.{
+                "drip", "fluid", "fluids", "line", "lines", "bag", "bags", "pole", "tube", "tubes",
+                "therapy", "infusion", "injection", "catheter", "needle", "antibiotic", "antibiotics",
+                "medication", "solution", "access", "port", "site", "push", "bolus",
+            })) return null;
+        }
         return .{ .value = val, .regnal = false };
     }
     return null;
 }
 
-fn bareMonthOrWeekday(typed_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+fn bareMonthOrWeekday(raw_word: []const u8, typed_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
+    if (raw_word.len == 0 or !std.ascii.isUpper(raw_word[0])) return null;
     if (after.len > 0 and after[0] == '.') return null;
     if (reading.weekday(typed_word)) |full_day| {
         const rest = std.mem.trimStart(u8, after, " \t");
         if (rest.len >= 2 and rest[0] == ',') {
             const after_comma = std.mem.trimStart(u8, rest[1..], " \t");
             if (after_comma.len > 0 and std.ascii.isDigit(after_comma[0])) return full_day;
-            const nw = followingWord(rest[1..]);
-            if (reading.monthId(nw) != null) return full_day;
+            if (after_comma.len > 0 and std.ascii.isUpper(after_comma[0])) {
+                const nw = followingWord(after_comma);
+                if (reading.monthId(nw) != null) return full_day;
+            }
         }
         return null;
     }
@@ -2733,7 +2829,7 @@ fn isAlwaysInitialism(raw: []const u8, after: []const u8) bool {
         "AI",  "OS",  "EST", "ET",  "IDE", "AST", "AR",  "UN",
         "DOI", "EV",  "NES", "EE",  "ROI", "IMO", "IO",  "UI",
         "ST",  "OOP", "VM",  "VCS", "API", "CPU", "GPU", "LLM",
-        "PNG", "GMO", "UAV", "ESC", "EP",  "PDF", "URL", "SQL",
+        "PNG", "GMO", "UAV", "EP",  "PDF", "URL", "SQL",
     };
     for (exact) |tok| if (std.mem.eql(u8, raw, tok)) return true;
     if (std.mem.eql(u8, raw, "CO") and after.len > 0 and std.ascii.isDigit(after[0])) return true;
@@ -2744,10 +2840,17 @@ fn isPronounceableAcronym(raw: []const u8) bool {
     const words = [_][]const u8{
         "FLOP", "NASA", "RAM", "LAN", "WAN", "BLOB", "CRUD", "BIOS", "MIPS",
         "LISP", "UNIX", "ANSI", "NIST", "CERN", "JSON", "PAC", "DOS", "ELF",
-        "RAW",  "LAB",  "PEW", "SAG", "NET", "FUSE", "WOFF", "UUID", "JPEG",
+        "RAW",  "LAB",  "PEW", "SAG", "NET", "FUSE", "WOFF", "JPEG",
     };
     for (words) |w| if (std.mem.eql(u8, raw, w)) return true;
     return false;
+}
+
+fn secondFollowingWord(after: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < after.len and !std.ascii.isAlphabetic(after[i])) : (i += 1) {}
+    while (i < after.len and (std.ascii.isAlphabetic(after[i]) or after[i] == '\'')) : (i += 1) {}
+    return followingWord(after[i..]);
 }
 
 fn jobInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]const u8 {
@@ -2755,15 +2858,21 @@ fn jobInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]
     if (!is_poss and !std.mem.eql(u8, raw_word, "Job")) return null;
     const pron = if (is_poss) "JH OW1 B Z" else "JH OW1 B";
     if (reading.startsWithChapterVerse(after)) return pron;
+    const trimmed_after = std.mem.trimStart(u8, after, " \t");
+    // Job IDs ("Job 1", "CI Job 1", "Job #3") are plain employment/CI jobs, not biblical Job.
+    if (trimmed_after.len > 0 and (std.ascii.isDigit(trimmed_after[0]) or trimmed_after[0] == '#')) return null;
     const next = followingWord(after);
     const plain_next = &.{
         "search", "market", "posting", "postings", "title", "titles", "description", "descriptions",
         "interview", "interviews", "offer", "offers", "application", "applications", "opening",
         "openings", "growth", "cut", "cuts", "loss", "losses", "security", "training", "board",
-        "boards", "site", "sites", "queue", "queues", "runner", "runners", "status", "id",
-        "failed", "completed", "control", "scheduler", "listing", "listings", "hunting",
-        "seeker", "seekers", "satisfaction", "performance", "creation", "opportunity", "opportunities",
-        "fair", "fairs", "center", "centre", "done", "well",
+        "boards", "site", "sites", "queue", "queues", "runner", "runners", "status", "id", "ids",
+        "failed", "completed", "succeeded", "passed", "canceled", "cancelled", "exited", "started",
+        "finished", "stopped", "aborted", "killed", "skipped", "queued", "pending", "running",
+        "control", "scheduler", "listing", "listings", "hunting", "seeker", "seekers",
+        "satisfaction", "performance", "creation", "opportunity", "opportunities",
+        "fair", "fairs", "center", "centre", "done", "well", "name", "number", "step", "steps",
+        "log", "logs", "output", "summary", "matrix", "timeout", "duration", "state",
     };
     if (wordAmong(next, plain_next)) return null;
     var pref = before;
@@ -2771,21 +2880,45 @@ fn jobInContext(raw_word: []const u8, before: []const u8, after: []const u8) ?[]
     const plain_prev = &.{
         "good", "great", "nice", "bad", "new", "old", "dream", "day", "night", "first", "last",
         "next", "best", "worst", "real", "hard", "easy", "side", "odd", "inside", "paint",
-        "hand", "nose", "cron", "batch", "build", "background", "print", "test", "a", "an",
-        "the", "my", "your", "his", "her", "our", "their", "this", "that", "every", "any", "no",
+        "hand", "nose", "cron", "batch", "build", "background", "print", "test", "ci", "cd",
+        "active", "pending", "queued", "running", "failed", "completed", "finished", "scheduled",
+        "remote", "summer", "temp", "temporary", "permanent", "workflow", "pipeline", "worker",
+        "daemon", "periodic", "recurring", "manual", "auto", "automated", "create", "start",
+        "stop", "run", "cancel", "delete", "kill", "retry", "submit", "trigger", "dispatch",
+        "deploy", "release", "lint", "check", "verify", "backup", "sync", "a", "an", "the",
+        "my", "your", "his", "her", "our", "their", "this", "that", "every", "any", "no",
     };
     if (wordAmong(prev, plain_prev)) return null;
     if (is_poss) return pron;
-    // Mid-sentence capitalized "Job" (e.g. "Book of Job", "patience of Job", "to Job", "answered Job")
     const trimmed_before = std.mem.trimEnd(u8, before, " \t\"'([{");
     const at_start = trimmed_before.len == 0 or std.mem.indexOfScalar(u8, ".!?;:\r\n", trimmed_before[trimmed_before.len - 1]) != null;
-    if (!at_start) return pron;
+    if (!at_start) {
+        // Title-case UI/CI headings ("Active Job", "Custom Job") have a capitalized preceding word;
+        // in biblical prose the preceding word is lowercase ("Book of Job", "answered Job", "to Job")
+        // or a biblical/honorific title ("Saint Job", "Patriarch Job").
+        const imm_prev = immediateRawWordBefore(before);
+        if (imm_prev.len > 0 and std.ascii.isUpper(imm_prev[0]) and !wordAmong(prev, &.{ "saint", "st", "patriarch", "prophet", "book" }))
+            return null;
+        return pron;
+    }
     // Sentence-initial "Job": biblical person/book when followed by narrative/biographical verbs or comma.
     if (after.len > 0 and (after[0] == ',' or after[0] == '.')) return pron;
+    if (wordAmong(next, &.{ "was", "is", "has", "did" })) {
+        const next2 = secondFollowingWord(after);
+        if (wordAmong(next2, &.{
+            "running", "canceled", "cancelled", "exited", "failed", "passed", "succeeded", "queued",
+            "pending", "started", "finished", "completed", "stopped", "aborted", "killed", "skipped",
+            "waiting", "scheduled", "done", "ready", "complete", "blocked", "stalled", "timed",
+            "retried", "retrying", "active", "paused", "resumed", "assigned", "created", "deleted",
+            "submitted", "triggered", "terminated", "suspended", "dispatched", "executing",
+            "posted", "filled", "open", "closed", "available", "listed", "advertised", "offered",
+        })) return null;
+        return pron;
+    }
     if (wordAmong(next, &.{
-        "was", "is", "had", "has", "did", "said", "answered", "replied", "spoke", "prayed",
-        "cried", "cursed", "rose", "fell", "lived", "died", "knew", "went", "made", "sent",
-        "offered", "tore", "heard", "saw", "stood", "sat", "and", "also", "then", "never",
+        "had", "said", "answered", "replied", "spoke", "prayed", "cried", "cursed", "arose",
+        "rose", "fell", "lived", "died", "knew", "went", "made", "sent", "offered", "tore",
+        "heard", "saw", "stood", "sat", "and", "also", "then", "never",
     })) return pron;
     return null;
 }
@@ -3291,22 +3424,53 @@ test "context-sensitive Job and Polish preserve plain-word readings" {
     try std.testing.expect(jobInContext("job", "He needs to find a ", ".") == null);
     try std.testing.expect(jobInContext("Job", "Good ", " on the project.") == null);
     try std.testing.expect(jobInContext("Job", "", " postings increased.") == null);
+    // Terminal/CI job messages must stay plain "job", not biblical Job.
+    try std.testing.expect(jobInContext("Job", "", " is running.") == null);
+    try std.testing.expect(jobInContext("Job", "", " was canceled.") == null);
+    try std.testing.expect(jobInContext("Job", "", " has exited.") == null);
+    try std.testing.expect(jobInContext("Job", "CI ", " 1") == null);
+    try std.testing.expect(jobInContext("Job", "Active ", "") == null);
     try std.testing.expectEqualStrings("P OW1 L IH0 SH", polishInContext("Polish", "French, German, and ", ".").?);
     try std.testing.expect(polishInContext("polish", "To ", " the steel.") == null);
     try std.testing.expect(polishInContext("Polish", "", " the silver.") == null);
 }
 
-test "Roman numerals distinguish regnal ordinals and structural cardinals" {
+test "Roman numerals distinguish regnal ordinals, structural cardinals, and pronoun I" {
     const papal = parseRomanInContext("II", "paul", "John Paul ", ".").?;
     try std.testing.expectEqual(@as(u32, 2), papal.value);
     try std.testing.expect(papal.regnal);
+    const papal_one = parseRomanInContext("I", "paul", "John Paul ", " was pope.").?;
+    try std.testing.expectEqual(@as(u32, 1), papal_one.value);
+    try std.testing.expect(papal_one.regnal);
     const vatican = parseRomanInContext("II", "vatican", "Vatican ", ".").?;
     try std.testing.expectEqual(@as(u32, 2), vatican.value);
     try std.testing.expect(!vatican.regnal);
     const part = parseRomanInContext("I", "part", "Part ", "-II").?;
     try std.testing.expectEqual(@as(u32, 1), part.value);
     try std.testing.expect(!part.regnal);
+    // Pronoun "I" and medical "IV" must never be misclassified as Roman numerals.
     try std.testing.expect(parseRomanInContext("I", "when", "When ", " arrived.") == null);
+    try std.testing.expect(parseRomanInContext("I", "book", "The book ", " read.") == null);
+    try std.testing.expect(parseRomanInContext("I", "class", "The class ", " took.") == null);
+    try std.testing.expect(parseRomanInContext("I", "question", "The question ", " asked.") == null);
+    try std.testing.expect(parseRomanInContext("I", "john", "Ask John, ", " think he knows.") == null);
+    try std.testing.expect(parseRomanInContext("I", "john", "Tell John ", " said hi.") == null);
+    try std.testing.expect(parseRomanInContext("I", "part", "For my part, ", " agree.") == null);
+    try std.testing.expect(parseRomanInContext("IV", "an", "an ", " drip") == null);
+    try std.testing.expect(parseRomanInContext("XX", "two", "two ", " chromosomes") == null);
+    // Bare weekday/month expansion requires capitalized tokens.
+    try std.testing.expectEqualStrings("saturday", bareMonthOrWeekday("Sat", "sat", "", ", 19 Dec 2026").?);
+    try std.testing.expect(bareMonthOrWeekday("sat", "sat", "He ", ", 5 minutes later") == null);
+    try std.testing.expect(bareMonthOrWeekday("sun", "sun", "In the ", ", 20 degrees") == null);
+    try std.testing.expect(bareMonthOrWeekday("Sat", "sat", "", ", may I ask") == null);
+    // Isaiah "Is" requires citation context, never ordinary sentence-initial "Is 3:30 okay?".
+    try std.testing.expect(!isIsaiahCitationContext("", false));
+    try std.testing.expect(!isIsaiahCitationContext("Hello. ", false));
+    try std.testing.expect(isIsaiahCitationContext("(", false));
+    try std.testing.expect(isIsaiahCitationContext("Cf. ", false));
+    try std.testing.expect(isIsaiahCitationContext("", true));
+    try std.testing.expect(!isPronounceableAcronym("UUID"));
+    try std.testing.expect(isPronounceableAcronym("CRUD"));
 }
 
 test "numeric ranges, currency symbols, and scales match cleanly" {

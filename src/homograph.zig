@@ -145,7 +145,7 @@ pub fn invertedSubject(before: []const u8) bool {
 
 fn isVerbAdverb(word: []const u8) bool {
     return among(word, &.{ "not", "never", "also", "still", "always", "just", "only", "often", "even", "ever", "already", "soon", "further" }) or
-        (word.len > 4 and std.ascii.endsWithIgnoreCase(word, "ly") and !among(word, &.{ "early", "daily", "weekly", "monthly", "yearly", "hourly", "holy", "only", "ugly", "likely", "lonely", "friendly", "elderly", "lovely", "lively", "deadly", "costly", "timely", "orderly", "belly", "rally", "folly", "ally", "apply", "reply", "supply", "rely", "fly", "sly", "ugly", "family", "assembly", "monopoly" }));
+        (word.len > 4 and std.ascii.endsWithIgnoreCase(word, "ly") and !among(word, &.{ "early", "daily", "weekly", "monthly", "yearly", "hourly", "holy", "only", "ugly", "likely", "lonely", "friendly", "elderly", "lovely", "lively", "deadly", "costly", "timely", "orderly", "belly", "rally", "folly", "ally", "apply", "reply", "supply", "rely", "fly", "sly", "family", "assembly", "monopoly" }));
 }
 
 fn clauseStart(before: []const u8) bool {
@@ -192,6 +192,13 @@ fn verbContext(before: []const u8, after: []const u8) bool {
         (object or among(previous, &.{ "he", "she", "it", "anyone", "someone", "everyone", "who" }) or std.ascii.endsWithIgnoreCase(previous, "s"))) return true;
     if (previous.len > 2 and std.ascii.endsWithIgnoreCase(previous, "s") and
         !among(previous, &.{ "is", "was", "his", "this", "as", "its" }) and among(next, &.{ "their", "our", "your", "his", "her" })) return true;
+    // Quantifier or relative-pronoun subject taking an object ("Some use it daily", "Systems which use the API").
+    if (object and among(previous, &.{ "some", "many", "most", "few", "others", "several", "who", "which" }) and
+        (preceding.len == 0 or !among(preceding, &.{ "of", "for", "in", "on", "at", "with", "by", "from", "to", "as", "into", "about", "without" }))) return true;
+    // Plural antecedent + relative pronoun subject ("Systems which use Python", "Commands that record output").
+    if (among(previous, &.{ "which", "who", "that" }) and preceding.len > 2 and std.ascii.endsWithIgnoreCase(preceding, "s") and
+        !among(preceding, &.{ "is", "was", "has", "as", "his", "this", "its", "thus", "plus", "across", "less", "unless" }) and
+        !among(next, &.{ "is", "was", "are", "were", "has", "had", "will", "would", "can", "could", "of", "in", "on", "for", "to" })) return true;
     if (clauseStart(before) and (object or
         (among(next, &.{ "and", "or" }) and take(&right, false).len > 0) or
         (next.len > 4 and std.ascii.endsWithIgnoreCase(next, "ly")))) return true;
@@ -228,7 +235,7 @@ fn contextSense(word: []const u8, before: []const u8, after: []const u8) ?u1 {
         if (determiner(next) and among(prev, &.{ "i", "he", "she", "we", "you", "they" })) return 1;
         if (determiner(prev) or among(next, &.{ "care", "healing", "treatment" })) return 0;
     } else if (std.mem.eql(u8, word, "lead")) {
-        if (among(next, &.{ "developer", "engineer", "designer", "singer", "guitar", "actor", "role", "author", "investigator", "researcher", "scientist", "time", "story", "article", "singer", "vocalist" })) return 0;
+        if (among(next, &.{ "developer", "engineer", "designer", "singer", "guitar", "actor", "role", "author", "investigator", "researcher", "scientist", "time", "story", "article", "vocalist" })) return 0;
         if (among(prev, &.{ "science", "tech", "team", "project", "engineering", "design", "product", "creative", "research" })) return 0;
         const metal_cues = &.{
             "contains", "contained", "containing", "molten", "smelted", "melted", "sank", "sink", "sunk",
@@ -243,7 +250,7 @@ fn contextSense(word: []const u8, before: []const u8, after: []const u8) ?u1 {
     } else if (std.mem.eql(u8, word, "close")) {
         if (among(next, &.{ "to", "by", "together", "enough", "behind", "near", "friends", "relatives", "family", "call", "range", "quarters", "proximity", "contact", "attention", "look", "race", "match", "finish" })) return 0;
     } else if (std.mem.eql(u8, word, "use")) {
-        if (among(prev, &.{ "whatever", "what", "which", "whose", "such", "some", "any", "much", "little", "more", "less", "good", "great", "no", "practical", "common", "daily", "fair", "oil", "drug", "land", "water", "energy", "power", "memory", "cpu", "disk", "battery", "heavy", "light", "full", "wide", "own", "personal", "commercial", "public", "private", "general", "frequent", "regular", "repeated", "single", "dual", "multi" })) return 0;
+        if (among(prev, &.{ "whatever", "what", "whose", "such", "any", "much", "little", "more", "less", "good", "great", "no", "practical", "common", "daily", "fair", "oil", "drug", "land", "water", "energy", "power", "memory", "cpu", "disk", "battery", "heavy", "light", "full", "wide", "own", "personal", "commercial", "public", "private", "general", "frequent", "regular", "repeated", "single", "dual", "multi" })) return 0;
     } else if (std.mem.eql(u8, word, "live")) {
         if (std.ascii.eqlIgnoreCase(prev, "to") and std.mem.endsWith(u8, std.mem.trimEnd(u8, before, " \t"), "-")) return 0;
     }
@@ -322,8 +329,8 @@ fn extraReading(word: []const u8, before: []const u8, after: []const u8) ?[]cons
         const next = take(&right, false);
         if (next.len > 0 and std.ascii.isDigit(next[0])) return "EY1 JH D";
         if (among(prev, &.{ "has", "have", "had", "he", "she", "it", "they", "we", "you", "i", "well", "slowly", "quickly", "badly", "gracefully", "oak", "barrel", "dry" })) return "EY1 JH D";
-        if (determiner(prev) or among(prev, &.{ "very", "most", "with", "of", "for", "to", "from", "some", "many", "few", "more", "middle" })) {
-            if (!among(prev, &.{ "middle" }) and !among(next, &.{ "by", "over", "since", "into", "out", "well", "badly" }))
+        if (determiner(prev) or among(prev, &.{ "very", "most", "with", "of", "for", "to", "from", "some", "many", "few", "more" })) {
+            if (!among(next, &.{ "by", "over", "since", "into", "out", "well", "badly" }))
                 return "EY1 JH IH0 D";
         }
         return null;
@@ -606,4 +613,7 @@ test "extended homograph rules cover content, rebel, incense, bow, lead, and inf
     try std.testing.expectEqualStrings("T EH1 R", predictInflected("tears", "He ", " the paper.").?.stem);
     try std.testing.expectEqualStrings("R IH0 K AO1 R D", predictInflected("records", "He ", " the meeting.").?.stem);
     try std.testing.expectEqualStrings("R EH1 K ER0 D", predictInflected("records", "The ", " are complete.").?.stem);
+    // Relative "which" and pronoun "some" take verb "use" (Y UW1 Z), not noun "use" (Y UW1 S).
+    try std.testing.expectEqualStrings("Y UW1 Z", predict("use", "Systems which ", " standard input.", null).?);
+    try std.testing.expectEqualStrings("Y UW1 Z", predict("use", "Some ", " it daily.", null).?);
 }
